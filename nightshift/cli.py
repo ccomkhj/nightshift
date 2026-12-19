@@ -1,5 +1,6 @@
 """nightshift command line."""
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -191,21 +192,27 @@ def read_pod_patch(path):
 
 
 def cmd_run(args):
+    if args.json and args.follow:
+        raise NightshiftError("--json and --follow cannot be combined: follow the log with `nightshift logs -f ID`.")
     goal = " ".join(args.goal_words) if args.goal_words else args.goal
     if args.goal_file:
         goal = Path(args.goal_file).read_text()
     if not goal:
         raise NightshiftError('Give the agent a goal:  nightshift run --goal "Make the test suite pass" --done-when "pytest -q"')
     machine = core.get_machine(args.on)
-    print(bold("\n  nightshift") + dim("  starting a shift on %s\n" % machine.name))
-    record = core.launch(
-        machine, goal, checks=args.done_when, criteria=args.criteria, budget=args.budget,
-        max_iterations=args.max_sessions, max_cost=args.max_cost, agent=args.agent, agent_cmd=args.agent_cmd,
-        model=args.model, image=args.image, setup=args.setup, protect=args.protect, env=args.env,
-        docker_args=args.docker_arg, gpus=args.gpus, cpu=args.cpu, memory=args.memory, storage=args.storage,
-        pod_patch=read_pod_patch(args.pod_patch), repo_dir=args.repo, no_repo=args.no_repo,
-        iteration_timeout=args.session_timeout, say=say)
-    ok("Shift started: %s" % bold(record["id"]))
+    with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+        print(bold("\n  nightshift") + dim("  starting a shift on %s\n" % machine.name))
+        record = core.launch(
+            machine, goal, checks=args.done_when, criteria=args.criteria, budget=args.budget,
+            max_iterations=args.max_sessions, max_cost=args.max_cost, agent=args.agent, agent_cmd=args.agent_cmd,
+            model=args.model, image=args.image, setup=args.setup, protect=args.protect, env=args.env,
+            docker_args=args.docker_arg, gpus=args.gpus, cpu=args.cpu, memory=args.memory, storage=args.storage,
+            pod_patch=read_pod_patch(args.pod_patch), repo_dir=args.repo, no_repo=args.no_repo,
+            iteration_timeout=args.session_timeout, say=say)
+        ok("Shift started: %s" % bold(record["id"]))
+    if args.json:
+        print(json.dumps(record, indent=1))
+        return
     print()
     print("  %s  %s" % (dim("Goal     "), goal.strip().splitlines()[0][:100]))
     for chk in args.done_when:
@@ -505,6 +512,7 @@ quick start:
     r.add_argument("--repo", default=".", help="repository to send (default: current directory)")
     r.add_argument("--no-repo", action="store_true", help="start from an empty workspace")
     r.add_argument("--follow", action="store_true", help="follow the log after starting")
+    r.add_argument("--json", action="store_true", help="print only the shift's record as JSON (progress goes to stderr)")
     r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("ls", help="list shifts on all machines")
