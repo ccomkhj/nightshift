@@ -226,7 +226,7 @@ nightshift machine setup NAME        install Docker on the machine
 nightshift machine ls | rm | default
 nightshift cluster add NAME          register a Kubernetes namespace (--context, -n, --cpu, --memory, ...)
 
-nightshift run [GOAL]                start a shift (see options below)
+nightshift run [GOAL] [--json]       start a shift (see options below)
 nightshift ls                        list shifts on all machines
 nightshift status [ID] [-w]          definition of done, sessions, budget
 nightshift logs [ID] [-f]            the shift log; --session N for one agent session
@@ -244,6 +244,16 @@ nightshift demo                      a complete shift with a scripted agent, no 
 ```
 
 `ID` can be a prefix and defaults to the most recent shift.
+
+A script should not parse the banner of `run` or rely on "the most recent shift": another shift
+may start in between. `run --json` prints the shift's record, so the script can address exactly
+the shift it started:
+
+```bash
+record=$(nightshift run --json --on "$machine" --repo "$checkout" --goal-file "$spec") || exit 1
+id=$(printf '%s' "$record" | jq -er '.id') || exit 1
+nightshift status "$id" --json
+```
 
 ### `nightshift run` options
 
@@ -270,6 +280,7 @@ nightshift demo                      a complete shift with a scripted agent, no 
 | `--pod-patch FILE` | | JSON merged into the pod spec; a `container` key is merged into the sandbox container (clusters). |
 | `--session-timeout` | `45m` | Longest a single agent session may run. |
 | `--no-repo` | | Start from an empty workspace. |
+| `--json` | | Print only the shift's record (`id`, `branch`, `upstream_sha`, ...) as JSON on stdout; progress goes to stderr. On failure stdout stays empty. Cannot be combined with `--follow`. |
 
 ### Credentials
 
