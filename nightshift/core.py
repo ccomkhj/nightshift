@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -426,10 +427,10 @@ class DockerMachine(Machine):
         return out
 
     def stream(self, script, stdin=None):
-        """Run a script and let its output flow to our terminal. Returns the exit code."""
+        """Run a script and let its output flow to sys.stdout, wherever that points now. Returns the exit code."""
         kwargs = {"input": stdin} if isinstance(stdin, (bytes, bytearray)) else {"stdin": subprocess.DEVNULL}
         try:
-            return subprocess.run(self.argv(script), **kwargs).returncode
+            return subprocess.run(self.argv(script), stdout=sys.stdout, **kwargs).returncode
         except KeyboardInterrupt:
             return 130
 
