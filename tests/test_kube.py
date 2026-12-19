@@ -127,6 +127,10 @@ class FakeClusterCase(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, out)
         return out
 
+    def cli_split(self, *args, cwd=None):
+        proc = subprocess.run([sys.executable, "-m", "nightshift"] + list(args), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return proc.returncode, proc.stdout.decode(), proc.stderr.decode()
+
     def wait_for(self, rid, statuses, timeout=90):
         deadline = time.time() + timeout
         while True:
@@ -180,6 +184,49 @@ class FakeClusterCase(unittest.TestCase):
             self.assertLess(time.time(), deadline)
             time.sleep(0.3)
         return rec["id"]
+
+    def git_repo(self, name):
+        repo = Path(self.tmp.name) / name
+        repo.mkdir()
+        (repo / "a.txt").write_text("a\n")
+        for cmd in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]):
+            subprocess.run(["git", "-C", str(repo)] + cmd, check=True)
+        return repo
+
+    def test_run_json_gives_scripts_the_id_of_the_shift_they_started(self):
+        repo = self.git_repo("repo")
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+        shift = ["run", "--json", "--on", "big", "--agent-cmd", "sleep 60", "--goal", "Wait"]
+        records = []
+        for where in (["--no-repo"], ["--repo", str(repo)]):
+            rc, out, err = self.cli_split(*(shift + where))
+            self.assertEqual(rc, 0, err)
+            self.assertIn("Shift started", err)
+            records.append(json.loads(out))
+        empty, packed = records
+        self.assertNotEqual(empty["id"], packed["id"])
+        for rec in records:
+            self.assertEqual(rec["branch"], "nightshift/" + rec["id"])
+        self.assertIsNone(empty["upstream_sha"])
+        self.assertEqual(packed["upstream_sha"], head)
+        for rec in records:   # the first one is no longer the latest: only its id finds it
+            self.assertEqual(json.loads(self.cli("status", rec["id"], "--json"))["id"], rec["id"])
+
+    def test_run_json_prints_nothing_on_stdout_when_no_shift_starts(self):
+        repo = self.git_repo("custom-image")
+        (repo / ".nightshift").mkdir()
+        (repo / ".nightshift" / "Dockerfile").write_text("FROM scratch\n")   # a cluster cannot build it: launch fails
+        rc, out, err = self.cli_split("run", "--json", "--on", "big", "--repo", str(repo), "--agent-cmd", "true", "--goal", "x")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("Cluster big is ready", err)
+        rc, out, err = self.cli_split("run", "--json", "--follow", "--on", "big", "--no-repo", "--agent-cmd", "true", "--goal", "x")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertEqual(json.loads(self.cli("ls", "--json")), [])
+
+    def test_run_without_json_talks_to_the_terminal(self):
+        rc, out, _ = self.cli_split("run", "--on", "big", "--no-repo", "--agent-cmd", "true", "--goal", "x")
+        self.assertEqual(rc, 0)
+        self.assertIn("Shift started", out)
 
     def test_stop_is_the_users_and_losing_the_pod_is_not(self):
         rid = self.slow_shift()
