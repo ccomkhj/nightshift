@@ -143,6 +143,11 @@ class LoopCase(unittest.TestCase):
         self.assertEqual(st["status"], "blocked")
         self.assertIn("staging DB password", st["reason"])
 
+    def test_gemini_workspace_is_trusted(self):
+        cmd = self.agent("pathlib.Path('t').write_text(os.environ.get('GEMINI_CLI_TRUST_WORKSPACE', ''))")
+        self.shift(cmd, checks=[{"name": "c", "cmd": "test -f t"}])
+        self.assertEqual((self.ws / "t").read_text(), "true")
+
     def test_human_messages_reach_the_prompt(self):
         (self.root / "inbox.jsonl").write_text(json.dumps({"text": "use tabs"}) + "\n")
         cmd = self.agent("pathlib.Path('heard').write_text('yes' if '(NEW) use tabs' in prompt else 'no')")

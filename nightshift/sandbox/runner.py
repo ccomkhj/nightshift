@@ -427,6 +427,7 @@ class Runner:
         env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
         env.setdefault("IS_SANDBOX", "1")
         env.setdefault("CI", "1")
+        env.setdefault("GEMINI_CLI_TRUST_WORKSPACE", "true")  # else Gemini CLI refuses to run headless
         env["NIGHTSHIFT"] = "1"
         env["NIGHTSHIFT_NOTES"] = str(self.notes)
         if env.get("OPENAI_API_KEY") and not env.get("CODEX_API_KEY"):
