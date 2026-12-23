@@ -1,8 +1,14 @@
 """Everything the CLI and the dashboard do: machines, launching shifts, reading state.
 
-Design rule: the remote machine needs nothing but an SSH login and Docker. All
-remote work is plain shell piped through the user's own `ssh`, so anything in
-~/.ssh/config (aliases, jump hosts, agents, keys) just works.
+A Machine is a place that can run sandboxes. Two backends implement it:
+
+  DockerMachine (here)      an SSH destination or this computer. It needs nothing but
+                            a login and Docker; all remote work is plain shell piped
+                            through the user's own `ssh`.
+  KubeMachine (kube.py)     a Kubernetes cluster, driven through the user's `kubectl`.
+                            Every shift gets a pod sized for that shift.
+
+Everything outside the Machine classes is backend-agnostic.
 """
 import hashlib
 import io
@@ -12,6 +18,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -21,6 +28,7 @@ from pathlib import Path
 
 PKG = Path(__file__).resolve().parent
 TERMINAL = ("succeeded", "out_of_budget", "stalled", "blocked", "stopped", "failed")
+LOST = "the sandbox is not running (try `nightshift resume`)"
 
 # credentials forwarded into the sandbox automatically when present locally
 AGENT_ENV = {
@@ -113,14 +121,254 @@ def registry_all():
 
 
 # ----------------------------------------------------------------------------
+# sizes shared by every backend
+# ----------------------------------------------------------------------------
+
+SIZE_UNITS = {"k": 2 ** 10, "m": 2 ** 20, "g": 2 ** 30, "t": 2 ** 40}
+
+
+def parse_size(text):
+    """'64g', '64Gi', '512M', '1.5t' -> bytes. Units are binary, as in Docker and Kubernetes."""
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([kmgt])(i?b?)$", str(text).strip().lower())
+    if not m:
+        raise NightshiftError("Cannot read size '%s'. Use forms like 64g, 512m or 1.5t." % text)
+    return int(float(m.group(1)) * SIZE_UNITS[m.group(2)])
+
+
+def fmt_size(nbytes):
+    """Bytes -> a Kubernetes quantity that is also readable: '64Gi', '1536Mi'."""
+    return "%dGi" % (nbytes >> 30) if nbytes % (1 << 30) == 0 else "%dMi" % max(1, nbytes >> 20)
+
+
+def parse_cpu(text):
+    """'16', '0.5' -> the same number as a canonical string."""
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        raise NightshiftError("Cannot read CPU count '%s'. Use a number like 16 or 0.5." % text)
+    return "%g" % value
+
+
+# ----------------------------------------------------------------------------
 # machines
 # ----------------------------------------------------------------------------
 
+def run_argv(argv, stdin=None, timeout=180, text=True, where="the machine"):
+    """Run a command. `stdin` may be bytes or an open file. Returns (returncode, stdout, stderr)."""
+    kwargs = {}
+    if isinstance(stdin, (bytes, bytearray)):
+        kwargs["input"] = bytes(stdin)
+    else:
+        kwargs["stdin"] = stdin if stdin is not None else subprocess.DEVNULL
+    try:
+        proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise NightshiftError("Timed out talking to %s" % where)
+    except FileNotFoundError as exc:
+        raise NightshiftError("Could not run %s: is it installed?" % exc.filename)
+    out, err = proc.stdout, proc.stderr.decode("utf-8", "replace")
+    return proc.returncode, (out.decode("utf-8", "replace") if text else out), err
+
+
+def finish_state(st, run_id, machine, alive, lost_reason=LOST, starting_ok=True):
+    """Fill in what only the machine knows, and mark a shift whose sandbox died as lost.
+    `starting_ok` says that a shift without a sandbox may simply not have started yet."""
+    st.setdefault("id", run_id)
+    st.setdefault("status", "starting")
+    st["machine"] = machine
+    st["alive"] = alive
+    stale = st["status"] not in TERMINAL and st["status"] != "lost" and not alive
+    if stale and (st["status"] != "starting" or not starting_ok):
+        st["status"], st["reason"] = "lost", lost_reason
+    return st
+
+
 class Machine:
-    """A place that can run sandboxes: an SSH destination, or this computer."""
+    """A place that can run sandboxes. This is the whole contract between nightshift and a backend.
+
+    A backend implements the methods that raise NotImplementedError. `sh_argv` is the central
+    one: it runs a shell script with the shift's run directory as working directory, wherever
+    that directory lives. Reading files, messages, archives and logs are built on it here.
+    """
+    kind = None
+
+    def __init__(self, name):
+        self.name = name
+
+    # ---- implemented by a backend -------------------------------------------
+
+    def to_dict(self):
+        """The machine's entry in config.json."""
+        raise NotImplementedError
+
+    def describe(self):
+        """One line for `nightshift machine ls`."""
+        raise NotImplementedError
+
+    def check(self):
+        """Probe the machine. Returns {"ok": can it run shifts, "status", "facts", "hint"}.
+        Raises NightshiftError if it cannot be reached at all."""
+        raise NotImplementedError
+
+    def prepare(self, opts, say):
+        """Called before a launch. Raises unless a shift with these options can start here.
+        An option the backend cannot honour is an error, never ignored."""
+        raise NotImplementedError
+
+    def resolve_image(self, image, dockerfile, custom, say):
+        """The image reference to run. `dockerfile` is the text to build from when `image`
+        is not given; `custom` says that it comes from the user's repository."""
+        raise NotImplementedError
+
+    def start(self, run_id, upload, env, image, opts, say):
+        """Create the sandbox, unpack the tar file `upload` into its run directory and start
+        the runner there with `env`. On failure nothing is left behind."""
+        raise NotImplementedError
+
+    def fetch_states(self, run_id=None):
+        """{id: state} for one shift or all of them, each passed through finish_state()."""
+        raise NotImplementedError
+
+    def sh_argv(self, run_id, script, tty=False):
+        """argv that runs `script` with the run directory as working directory."""
+        raise NotImplementedError
+
+    def shell_argv(self, run_id):
+        """argv for an interactive shell in the workspace."""
+        raise NotImplementedError
+
+    def stop(self, run_id):
+        """Stop the shift. The runner writes its report before the sandbox goes away."""
+        raise NotImplementedError
+
+    def resume(self, run_id, add="2h", opts=None):
+        """Restart the sandbox of a stopped, finished or lost shift with `add` more time."""
+        raise NotImplementedError
+
+    def remove(self, run_id):
+        """Delete the sandbox and the run directory."""
+        raise NotImplementedError
+
+    def export_bundle(self, run_id, rng, image):
+        """A git bundle of `rng` from the workspace: (returncode, bytes, stderr)."""
+        raise NotImplementedError
+
+    # ---- the same on every backend ------------------------------------------
+
+    def reject(self, opts, *names):
+        bad = [n for n in names if (opts or {}).get(n)]
+        if bad:
+            raise NightshiftError("%s cannot be used on '%s': it is a %s machine." % (
+                ", ".join("--" + {"docker_args": "docker-arg"}.get(n, n.replace("_", "-")) for n in bad),
+                self.name, self.kind))
+
+    def sh(self, run_id, script, stdin=None, timeout=180, text=True):
+        return run_argv(self.sh_argv(run_id, script), stdin, timeout, text, "machine '%s'" % self.name)
+
+    def sh_must(self, run_id, script, what, **kw):
+        rc, out, err = self.sh(run_id, script, **kw)
+        if rc != 0:
+            raise NightshiftError("%s failed on machine '%s':\n%s" % (what, self.name, err.strip()[-1500:]))
+        return out
+
+    def get_state(self, run_id):
+        states = self.fetch_states(run_id)
+        if run_id not in states:
+            raise NightshiftError("Shift %s was not found on machine '%s'" % (run_id, self.name))
+        return states[run_id]
+
+    def read_file(self, run_id, rel, tail_bytes=None):
+        """Read a file from the run directory (text). Returns '' if missing."""
+        if ".." in Path(rel).parts or rel.startswith("/"):
+            raise NightshiftError("bad path")
+        path = shlex.quote(rel)
+        cmd = ("tail -c %d %s" % (int(tail_bytes), path)) if tail_bytes else ("cat %s" % path)
+        rc, out, _ = self.sh(run_id, "[ -f %s ] && %s" % (path, cmd), timeout=60)
+        return out if rc == 0 else ""
+
+    def tell(self, run_id, text):
+        line = json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "text": text.strip()}) + "\n"
+        self.sh_must(run_id, "cat >> inbox.jsonl", "Sending the message", stdin=line.encode())
+
+    def pull_archive(self, run_id, dest):
+        rc, data, err = self.sh(run_id, "tar -C workspace -czf - .", timeout=900, text=False)
+        if rc != 0:
+            raise NightshiftError("Could not archive the workspace: %s" % err.strip()[-500:])
+        Path(dest).write_bytes(data)
+        return len(data)
+
+    def follow_logs(self, run_id):
+        """Let the shift log flow to our terminal until interrupted. Returns the exit code."""
+        try:
+            return subprocess.run(self.sh_argv(run_id, "tail -n 200 -F run.log 2>/dev/null"),
+                                  stdin=subprocess.DEVNULL).returncode
+        except KeyboardInterrupt:
+            return 130
+
+
+CHECK_SCRIPT = r"""
+echo "os=$(uname -sm)"
+echo "cpus=$( (nproc || sysctl -n hw.ncpu) 2>/dev/null)"
+echo "mem_kb=$( (awk '/MemTotal/{print $2}' /proc/meminfo) 2>/dev/null)"
+echo "disk_kb=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}')"
+echo "gpu=$( (nvidia-smi --query-gpu=name --format=csv,noheader | head -1) 2>/dev/null)"
+if docker info >/dev/null 2>&1; then echo "docker=docker"
+elif sudo -n docker info >/dev/null 2>&1; then echo "docker=sudo docker"
+elif command -v docker >/dev/null 2>&1; then echo "docker=denied"
+else echo "docker=missing"; fi
+echo "docker_version=$( (docker --version | sed 's/Docker version \([^,]*\).*/\1/') 2>/dev/null)"
+"""
+
+LIST_SCRIPT = r"""
+cd "$BASE" 2>/dev/null || exit 0
+echo "@@containers"
+$DOCKER ps --filter label=nightshift.run --format '{{.Label "nightshift.run"}}' 2>/dev/null
+for d in %s; do
+  id="${d%%/}"
+  [ -f "$id/spec.json" ] || continue
+  echo "@@run $id"
+  cat "$id/state.json" 2>/dev/null || echo '{}'
+  echo
+done
+"""
+
+START_SCRIPT = r"""set -e
+RUN="$BASE/{id}"
+if [ -e "$RUN" ]; then echo "run directory already exists" >&2; exit 1; fi
+mkdir -p "$RUN/workspace"
+tar -x -C "$RUN" -f -
+( umask 077; mv "$RUN/.env.upload" "$BASE/{id}.env" )
+RUN="$(cd "$RUN" && pwd)"
+$DOCKER run -d --name nightshift-{id} --init --restart on-failure:3 --label nightshift.run={id} \
+  --env-file "$BASE/{id}.env" -v "$RUN":/nightshift -v "$RUN/workspace":/workspace -w /workspace \
+  {extra} {image} python3 /nightshift/runner.py >/dev/null
+"""
+
+# ${BASE:?} makes the shell stop instead of deleting from / if BASE were ever empty
+REMOVE_SCRIPT = r"""$DOCKER rm -f nightshift-{id} >/dev/null 2>&1 || true
+RUN="${{BASE:?}}/{id}"
+if [ -d "$RUN" ]; then
+  rm -rf "$RUN" 2>/dev/null || $DOCKER run --rm -v "$BASE":/b alpine rm -rf /b/{id} 2>/dev/null || sudo -n rm -rf "$RUN"
+fi
+rm -f "$RUN.env"
+"""
+
+EXPORT_SCRIPT = r"""if $DOCKER ps --format '{{{{.Names}}}}' | grep -qx nightshift-{id}; then
+  $DOCKER exec nightshift-{id} {git}
+else
+  $DOCKER run --rm -v "$BASE/{id}/workspace":/workspace {image} {git}
+fi"""
+
+
+class DockerMachine(Machine):
+    """An SSH destination, or this computer, with Docker. Anything in ~/.ssh/config
+    (aliases, jump hosts, agents, keys) just works."""
+    kind = "docker"
 
     def __init__(self, name, dest=None, port=None, identity=None, docker="docker", **_):
-        self.name = name
+        Machine.__init__(self, name)
         self.dest = dest
         self.port = port
         self.identity = identity
@@ -139,6 +387,9 @@ class Machine:
 
     def to_dict(self):
         return {"dest": self.dest, "port": self.port, "identity": self.identity, "docker": self.docker}
+
+    def describe(self):
+        return "%s%s" % (self.dest or "this computer", "  -p %s" % self.port if self.port else "")
 
     def ssh_argv(self, tty=False):
         argv = ["ssh", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4",
@@ -163,22 +414,8 @@ class Machine:
         return self.ssh_argv(tty) + ["bash -c " + shlex.quote(script)]
 
     def run(self, script, stdin=None, timeout=180, text=True):
-        """Run a shell script on the machine. `stdin` may be bytes or an open file.
-        Returns (returncode, stdout, stderr). Inside the script $DOCKER and $BASE are set."""
-        kwargs = {}
-        if isinstance(stdin, (bytes, bytearray)):
-            kwargs["input"] = bytes(stdin)
-        else:
-            kwargs["stdin"] = stdin if stdin is not None else subprocess.DEVNULL
-        try:
-            proc = subprocess.run(self.argv(script), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  timeout=timeout, **kwargs)
-        except subprocess.TimeoutExpired:
-            raise NightshiftError("Timed out talking to machine '%s'" % self.name)
-        except FileNotFoundError as exc:
-            raise NightshiftError("Could not run %s: is it installed?" % exc.filename)
-        out, err = proc.stdout, proc.stderr.decode("utf-8", "replace")
-        return proc.returncode, (out.decode("utf-8", "replace") if text else out), err
+        """Run a shell script on the machine. Inside the script $DOCKER and $BASE are set."""
+        return run_argv(self.argv(script), stdin, timeout, text, "machine '%s'" % self.name)
 
     def must(self, script, what, **kw):
         rc, out, err = self.run(script, **kw)
@@ -190,12 +427,127 @@ class Machine:
         return out
 
     def stream(self, script, stdin=None):
-        """Run a script and let its output flow to our terminal. Returns the exit code."""
+        """Run a script and let its output flow to sys.stdout, wherever that points now. Returns the exit code."""
         kwargs = {"input": stdin} if isinstance(stdin, (bytes, bytearray)) else {"stdin": subprocess.DEVNULL}
         try:
-            return subprocess.run(self.argv(script), **kwargs).returncode
+            return subprocess.run(self.argv(script), stdout=sys.stdout, **kwargs).returncode
         except KeyboardInterrupt:
             return 130
+
+    def install_docker(self):
+        return self.stream("curl -fsSL https://get.docker.com | sudo sh && sudo usermod -aG docker \"$USER\" || true")
+
+    # ---- the Machine contract -----------------------------------------------
+
+    def check(self):
+        out = self.must(CHECK_SCRIPT, "Machine check", timeout=60)
+        info = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        facts = [info.get("os", "?"), "%s CPUs" % (info.get("cpus") or "?"),
+                 "%s GB RAM" % round(int(info.get("mem_kb") or 0) / 1048576, 1),
+                 "%s GB free disk" % round(int(info.get("disk_kb") or 0) / 1048576, 1)]
+        if info.get("gpu"):
+            facts.append("GPU " + info["gpu"])
+        docker = info.get("docker")
+        res = {"ok": docker in ("docker", "sudo docker"), "facts": ", ".join(facts), "hint": ""}
+        if res["ok"]:
+            self.docker = docker
+            res["status"] = "Docker %s%s" % (info.get("docker_version") or "ok", " (via sudo)" if docker != "docker" else "")
+        elif docker == "denied":
+            res["status"] = "Docker is installed, but this user may not use it"
+            res["hint"] = "sudo usermod -aG docker $USER   (then log out and in again)"
+        else:
+            res["status"] = "Docker is not installed"
+            res["hint"] = "nightshift machine setup %s" % self.name
+        return res
+
+    def prepare(self, opts, say):
+        self.reject(opts, "storage", "pod_patch")
+        info = self.check()
+        if not info["ok"]:
+            raise NightshiftError("%s on '%s'. Fix it with:\n\n    %s" % (info["status"], self.name, info["hint"]))
+        say("Machine %s is ready (%s)" % (self.name, info["facts"]))
+
+    def resolve_image(self, image, dockerfile, custom, say):
+        if image:
+            return image
+        tag = "nightshift-sandbox:" + dockerfile_hash(dockerfile)
+        rc, _, _ = self.run("$DOCKER image inspect %s >/dev/null 2>&1" % tag, timeout=60)
+        if rc != 0:
+            say("Building the sandbox image on %s (first time only, takes a few minutes)" % self.name)
+            if self.stream("$DOCKER build -t %s - " % tag, stdin=dockerfile.encode()) != 0:
+                raise NightshiftError("Building the sandbox image failed on machine '%s'" % self.name)
+        return tag
+
+    def start(self, run_id, upload, env, image, opts, say):
+        with tarfile.open(str(upload), "a") as tar:  # the credentials travel with the upload, then move out of the run directory
+            data = "".join("%s=%s\n" % kv for kv in sorted(env.items())).encode()
+            ti = tarfile.TarInfo(".env.upload")
+            ti.size, ti.mode, ti.mtime = len(data), 0o600, int(time.time())
+            tar.addfile(ti, io.BytesIO(data))
+        extra = list(opts.get("docker_args") or [])
+        if opts.get("cpu"):
+            extra.append("--cpus=" + parse_cpu(opts["cpu"]))
+        if opts.get("memory"):
+            extra.append("--memory=%d" % parse_size(opts["memory"]))
+        if opts.get("gpus"):
+            extra += ["--gpus", str(opts["gpus"])]
+        script = START_SCRIPT.format(id=run_id, extra=" ".join(shlex.quote(a) for a in extra), image=shlex.quote(image))
+        with open(str(upload), "rb") as fh:
+            self.must(script, "Starting the sandbox", stdin=fh, timeout=1800)
+
+    def fetch_states(self, run_id=None):
+        pattern = shlex.quote(run_id) + "/" if run_id else "*/"
+        rc, out, err = self.run(LIST_SCRIPT % pattern, timeout=45)
+        if rc != 0:
+            raise NightshiftError("Cannot reach machine '%s': %s" % (self.name, err.strip()[-300:]))
+        alive, states, current, buf = set(), {}, None, []
+
+        def flush():
+            if current is None or current == "@containers":
+                return
+            try:
+                st = json.loads("\n".join(buf) or "{}")
+            except ValueError:
+                st = {}
+            states[current] = finish_state(st, current, self.name, current in alive)
+
+        for line in out.splitlines():
+            if line == "@@containers":
+                current = "@containers"
+            elif line.startswith("@@run "):
+                flush()
+                current, buf = line[6:].strip(), []
+            elif current == "@containers":
+                if line.strip():
+                    alive.add(line.strip())
+            elif current:
+                buf.append(line)
+        flush()
+        return states
+
+    def sh_argv(self, run_id, script, tty=False):
+        return self.argv('cd "$BASE"/%s && %s' % (shlex.quote(run_id), script), tty)
+
+    def shell_argv(self, run_id):
+        return self.argv("$DOCKER exec -it -w /workspace nightshift-%s bash" % run_id, tty=True)
+
+    def stop(self, run_id):
+        self.must('touch "$BASE"/%s/STOP; $DOCKER stop -t 90 nightshift-%s >/dev/null 2>&1 || true' % (run_id, run_id),
+                  "Stopping the shift", timeout=150)
+
+    def resume(self, run_id, add="2h", opts=None):
+        self.reject(opts, "cpu", "memory", "gpus", "storage")
+        req = json.dumps({"add_seconds": parse_duration(add)})
+        self.must('cat > "$BASE"/%s/RESUME && rm -f "$BASE"/%s/STOP && $DOCKER start nightshift-%s >/dev/null'
+                  % (run_id, run_id, run_id), "Resuming the shift", stdin=req.encode())
+
+    def remove(self, run_id):
+        self.must(REMOVE_SCRIPT.format(id=shlex.quote(run_id)), "Removing the shift", timeout=300)
+
+    def export_bundle(self, run_id, rng, image):
+        git = "git -c safe.directory=* -C /workspace bundle create - %s" % shlex.quote(rng)
+        script = EXPORT_SCRIPT.format(id=run_id, git=git, image=shlex.quote(image or "nightshift-sandbox"))
+        return self.run(script, timeout=900, text=False)
 
 
 def control_dir():
@@ -215,6 +567,13 @@ def control_dir():
     return None
 
 
+def machine_from_config(name, entry):
+    if entry.get("kind") == "k8s":
+        from .kube import KubeMachine
+        return KubeMachine(name, **entry)
+    return DockerMachine(name, **entry)
+
+
 def get_machine(name=None, cfg=None):
     cfg = cfg or load_config()
     if name is None:
@@ -224,52 +583,26 @@ def get_machine(name=None, cfg=None):
                 name = next(iter(cfg["machines"]))
             elif not cfg["machines"]:
                 raise NightshiftError(
-                    "No machine registered yet. Add one you can already SSH into:\n\n"
-                    "    nightshift machine add mybox ubuntu@ec2-12-34-56-78.compute.amazonaws.com\n\n"
+                    "No machine registered yet. Add a machine you can already SSH into, or a Kubernetes cluster:\n\n"
+                    "    nightshift machine add mybox ubuntu@ec2-12-34-56-78.compute.amazonaws.com\n"
+                    "    nightshift cluster add mycluster --context my-kube-context\n\n"
                     "or use --on local to run in Docker on this computer.")
             else:
                 raise NightshiftError("Several machines are registered; pick one with --on NAME (%s)"
                                       % ", ".join(sorted(cfg["machines"])))
     if name == "local":
-        return Machine("local")
+        return DockerMachine("local")
     if name not in cfg["machines"]:
         raise NightshiftError("Unknown machine '%s'. Registered: %s" % (name, ", ".join(sorted(cfg["machines"])) or "none"))
-    return Machine(name, **cfg["machines"][name])
+    return machine_from_config(name, cfg["machines"][name])
 
 
 def all_machines(cfg=None):
     cfg = cfg or load_config()
-    machines = [Machine(n, **m) for n, m in sorted(cfg["machines"].items())]
+    machines = [machine_from_config(n, m) for n, m in sorted(cfg["machines"].items())]
     if (home() / "sandboxes").exists() or not machines:
-        machines.append(Machine("local"))
+        machines.append(DockerMachine("local"))
     return machines
-
-
-CHECK_SCRIPT = r"""
-echo "os=$(uname -sm)"
-echo "cpus=$( (nproc || sysctl -n hw.ncpu) 2>/dev/null)"
-echo "mem_kb=$( (awk '/MemTotal/{print $2}' /proc/meminfo) 2>/dev/null)"
-echo "disk_kb=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}')"
-echo "gpu=$( (nvidia-smi --query-gpu=name --format=csv,noheader | head -1) 2>/dev/null)"
-if docker info >/dev/null 2>&1; then echo "docker=docker"
-elif sudo -n docker info >/dev/null 2>&1; then echo "docker=sudo docker"
-elif command -v docker >/dev/null 2>&1; then echo "docker=denied"
-else echo "docker=missing"; fi
-echo "docker_version=$( (docker --version | sed 's/Docker version \([^,]*\).*/\1/') 2>/dev/null)"
-"""
-
-
-def check_machine(machine):
-    """Probe a machine. Returns a dict of facts; raises NightshiftError if unreachable."""
-    out = machine.must(CHECK_SCRIPT, "Machine check", timeout=60)
-    info = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-    info["mem_gb"] = round(int(info.get("mem_kb") or 0) / 1048576, 1)
-    info["disk_gb"] = round(int(info.get("disk_kb") or 0) / 1048576, 1)
-    return info
-
-
-def install_docker(machine):
-    return machine.stream("curl -fsSL https://get.docker.com | sudo sh && sudo usermod -aG docker \"$USER\" || true")
 
 
 # ----------------------------------------------------------------------------
@@ -297,6 +630,7 @@ def fmt_dur(seconds):
 
 
 def make_run_id(goal):
+    """A readable id that is also a valid Docker name and Kubernetes label and object name."""
     words = re.findall(r"[a-z0-9]+", goal.lower())
     stop = {"the", "a", "an", "to", "of", "and", "in", "on", "for", "so", "that", "all", "is", "it", "with"}
     words = [w for w in words if w not in stop][:3] or ["shift"]
@@ -374,20 +708,15 @@ def collect_env(agent_kind, extra, cfg):
     return env
 
 
-def ensure_image(machine, dockerfile_text, say=print):
-    tag = "nightshift-sandbox:" + hashlib.sha256(dockerfile_text.encode()).hexdigest()[:12]
-    rc, _, _ = machine.run("$DOCKER image inspect %s >/dev/null 2>&1" % tag, timeout=60)
-    if rc == 0:
-        return tag, False
-    say("Building the sandbox image on %s (first time only, takes a few minutes)" % machine.name)
-    rc = machine.stream("$DOCKER build -t %s - " % tag, stdin=dockerfile_text.encode())
-    if rc != 0:
-        raise NightshiftError("Building the sandbox image failed on machine '%s'" % machine.name)
-    return tag, True
+def dockerfile_hash(text):
+    """The tag of a sandbox image: the same Dockerfile gives the same tag everywhere.
+    .github/workflows/image.yml publishes the built-in image under this tag."""
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=None, max_cost=None, agent="claude",
            agent_cmd=None, model=None, image=None, setup=None, protect=(), env=(), docker_args=(), gpus=None,
+           cpu=None, memory=None, storage=None, pod_patch=None,
            repo_dir=".", no_repo=False, iteration_timeout="45m", extra_spec=None, say=print):
     """Start a shift. Returns the registry record."""
     cfg = load_config()
@@ -399,18 +728,9 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
         raise NightshiftError("Unknown agent '%s'. Choose from: claude, codex, gemini, or use --agent-cmd." % agent)
     sandbox_env = collect_env(kind, env, cfg)
     run_id = make_run_id(goal)
-
-    info = check_machine(machine)
-    if info.get("docker") == "missing":
-        raise NightshiftError("Docker is not installed on '%s'. Install it with:\n\n    nightshift machine setup %s"
-                              % (machine.name, machine.name))
-    if info.get("docker") == "denied":
-        raise NightshiftError("Docker is installed on '%s' but this user may not use it. Fix with:\n\n"
-                              "    sudo usermod -aG docker $USER   (then log out and in again)" % machine.name)
-    machine.docker = info["docker"]
-    say("Machine %s is ready (%s CPUs, %s GB RAM, %s GB free disk%s)" % (
-        machine.name, info.get("cpus") or "?", info["mem_gb"], info["disk_gb"],
-        ", GPU: " + info["gpu"] if info.get("gpu") else ""))
+    opts = {k: v for k, v in (("cpu", cpu), ("memory", memory), ("gpus", gpus), ("storage", storage),
+                              ("docker_args", list(docker_args or [])), ("pod_patch", pod_patch)) if v}
+    machine.prepare(opts, say)
 
     repo = None if no_repo else find_repo(repo_dir)
     spec = {
@@ -434,12 +754,9 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
         else:
             say("No git repository here: the agent starts from an empty workspace")
 
-        if image:
-            tag = image
-        else:
-            custom = repo / ".nightshift" / "Dockerfile" if repo else None
-            dockerfile = (custom if custom and custom.exists() else PKG / "sandbox" / "Dockerfile").read_text()
-            tag, _ = ensure_image(machine, dockerfile, say)
+        custom = repo / ".nightshift" / "Dockerfile" if repo else None
+        custom = custom if custom and custom.exists() else None
+        tag = machine.resolve_image(image, (custom or PKG / "sandbox" / "Dockerfile").read_text(), bool(custom), say)
         say("Sandbox image ready (%s)" % tag)
 
         archive = tmp / "upload.tar"
@@ -450,26 +767,9 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
                 tar.addfile(ti, io.BytesIO(data))
             add_bytes("spec.json", json.dumps(spec, indent=1).encode())
             add_bytes("runner.py", (PKG / "sandbox" / "runner.py").read_bytes())
-            add_bytes(".env.upload", "".join("%s=%s\n" % kv for kv in sorted(sandbox_env.items())).encode(), 0o600)
             if pack:
                 tar.add(str(tmp / "repo.bundle"), arcname="repo.bundle")
-
-        extra = list(docker_args or [])
-        if gpus:
-            extra += ["--gpus", gpus]
-        script = """set -e
-RUN="$BASE/{id}"
-if [ -e "$RUN" ]; then echo "run directory already exists" >&2; exit 1; fi
-mkdir -p "$RUN/workspace"
-tar -x -C "$RUN" -f -
-( umask 077; mv "$RUN/.env.upload" "$BASE/{id}.env" )
-RUN="$(cd "$RUN" && pwd)"
-$DOCKER run -d --name nightshift-{id} --init --restart on-failure:3 --label nightshift.run={id} \\
-  --env-file "$BASE/{id}.env" -v "$RUN":/nightshift -v "$RUN/workspace":/workspace -w /workspace \\
-  {extra} {image} python3 /nightshift/runner.py >/dev/null
-""".format(id=run_id, extra=" ".join(shlex.quote(a) for a in extra), image=shlex.quote(tag))
-        with open(str(archive), "rb") as fh:
-            machine.must(script, "Starting the sandbox", stdin=fh, timeout=1800)
+        machine.start(run_id, archive, sandbox_env, tag, opts, say)
 
     record = {"id": run_id, "machine": machine.name, "goal": goal, "created_at": time.time(), "image": tag,
               "repo": str(repo) if repo else None, "upstream_sha": pack["head"] if pack else None,
@@ -482,58 +782,6 @@ $DOCKER run -d --name nightshift-{id} --init --restart on-failure:3 --label nigh
 # reading state
 # ----------------------------------------------------------------------------
 
-LIST_SCRIPT = r"""
-cd "$BASE" 2>/dev/null || exit 0
-echo "@@containers"
-$DOCKER ps --filter label=nightshift.run --format '{{.Label "nightshift.run"}}' 2>/dev/null
-for d in %s; do
-  id="${d%%/}"
-  [ -f "$id/spec.json" ] || continue
-  echo "@@run $id"
-  cat "$id/state.json" 2>/dev/null || echo '{}'
-  echo
-done
-"""
-
-
-def fetch_states(machine, run_id=None):
-    """All shift states on a machine: {id: state}. Adds 'alive' and fixes up stale statuses."""
-    pattern = shlex.quote(run_id) + "/" if run_id else "*/"
-    rc, out, err = machine.run(LIST_SCRIPT % pattern, timeout=45)
-    if rc != 0:
-        raise NightshiftError("Cannot reach machine '%s': %s" % (machine.name, err.strip()[-300:]))
-    alive, states, current, buf = set(), {}, None, []
-
-    def flush():
-        if current is None or current == "@containers":
-            return
-        try:
-            st = json.loads("\n".join(buf) or "{}")
-        except ValueError:
-            st = {}
-        st.setdefault("id", current)
-        st.setdefault("status", "starting")
-        st["machine"] = machine.name
-        st["alive"] = current in alive
-        if st["status"] not in TERMINAL and not st["alive"] and st["status"] != "starting":
-            st["status"], st["reason"] = "lost", "the sandbox container is not running (try `nightshift resume`)"
-        states[current] = st
-
-    for line in out.splitlines():
-        if line == "@@containers":
-            current = "@containers"
-        elif line.startswith("@@run "):
-            flush()
-            current, buf = line[6:].strip(), []
-        elif current == "@containers":
-            if line.strip():
-                alive.add(line.strip())
-        elif current:
-            buf.append(line)
-    flush()
-    return states
-
-
 def list_runs(machine_name=None):
     """States from every machine (in parallel), newest first. Unreachable machines are reported."""
     cfg = load_config()
@@ -543,7 +791,7 @@ def list_runs(machine_name=None):
 
     def one(m):
         try:
-            return m, fetch_states(m), None
+            return m, m.fetch_states(), None
         except NightshiftError as exc:
             return m, {}, str(exc)
 
@@ -584,51 +832,12 @@ def find_run(prefix=None):
     raise NightshiftError("No shift matches '%s'. See `nightshift ls`." % prefix)
 
 
-def get_state(machine, run_id):
-    states = fetch_states(machine, run_id)
-    if run_id not in states:
-        raise NightshiftError("Shift %s was not found on machine '%s'" % (run_id, machine.name))
-    return states[run_id]
-
-
-def read_file(machine, run_id, rel, tail_bytes=None):
-    """Read a file from the run directory (text). Returns '' if missing."""
-    if ".." in Path(rel).parts or rel.startswith("/"):
-        raise NightshiftError("bad path")
-    path = '"$BASE"/%s/%s' % (shlex.quote(run_id), shlex.quote(rel))
-    cmd = ("tail -c %d %s" % (int(tail_bytes), path)) if tail_bytes else ("cat %s" % path)
-    rc, out, _ = machine.run("[ -f %s ] && %s" % (path, cmd), timeout=60)
-    return out if rc == 0 else ""
-
-
 # ----------------------------------------------------------------------------
 # acting on a shift
 # ----------------------------------------------------------------------------
 
-def stop(machine, run_id):
-    machine.must('touch "$BASE"/%s/STOP; $DOCKER stop -t 90 nightshift-%s >/dev/null 2>&1 || true' % (run_id, run_id),
-                 "Stopping the shift", timeout=150)
-
-
-def tell(machine, run_id, text):
-    line = json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "text": text.strip()}) + "\n"
-    machine.must('cat >> "$BASE"/%s/inbox.jsonl' % shlex.quote(run_id), "Sending the message", stdin=line.encode())
-
-
-def resume(machine, run_id, add="2h"):
-    req = json.dumps({"add_seconds": parse_duration(add)})
-    machine.must('cat > "$BASE"/%s/RESUME && rm -f "$BASE"/%s/STOP && $DOCKER start nightshift-%s >/dev/null'
-                 % (run_id, run_id, run_id), "Resuming the shift", stdin=req.encode())
-
-
 def remove(machine, run_id):
-    rid = shlex.quote(run_id)
-    machine.must("""$DOCKER rm -f nightshift-{id} >/dev/null 2>&1 || true
-if [ -d "$BASE/{id}" ]; then
-  rm -rf "$BASE/{id}" 2>/dev/null || $DOCKER run --rm -v "$BASE":/b alpine rm -rf /b/{id} 2>/dev/null || sudo -n rm -rf "$BASE/{id}"
-fi
-rm -f "$BASE/{id}.env"
-""".format(id=rid), "Removing the shift", timeout=300)
+    machine.remove(run_id)
     path = registry_dir() / (run_id + ".json")
     if path.exists():
         path.unlink()
@@ -637,7 +846,7 @@ rm -f "$BASE/{id}.env"
 def pull(machine, run_id, repo_dir="."):
     """Fetch the shift's branch into the local repository. Returns (branch, n_commits) or raises."""
     rec = registry_load(run_id) or {}
-    state = get_state(machine, run_id)
+    state = machine.get_state(run_id)
     branch = state.get("branch") or rec.get("branch") or ("nightshift/" + run_id)
     repo = find_repo(repo_dir)
     if not repo:
@@ -648,14 +857,7 @@ def pull(machine, run_id, repo_dir="."):
                                stderr=subprocess.DEVNULL).returncode != 0:
         base = None  # a different clone: fetch full history
     rng = "%s..%s" % (base, branch) if base else branch
-    git = "git -c safe.directory=* -C /workspace bundle create - %s" % shlex.quote(rng)
-    image = shlex.quote(rec.get("image") or "nightshift-sandbox")
-    script = """if $DOCKER ps --format '{{{{.Names}}}}' | grep -qx nightshift-{id}; then
-  $DOCKER exec nightshift-{id} {git}
-else
-  $DOCKER run --rm -v "$BASE/{id}/workspace":/workspace {image} {git}
-fi""".format(id=run_id, git=git, image=image)
-    rc, data, err = machine.run(script, timeout=900, text=False)
+    rc, data, err = machine.export_bundle(run_id, rng, rec.get("image"))
     if rc != 0:
         if "empty bundle" in err:
             return branch, 0
@@ -670,21 +872,13 @@ fi""".format(id=run_id, git=git, image=image)
         git_out(repo, "fetch", "-q", bundle, "+refs/heads/%s:refs/heads/%s" % (branch, branch))
     finally:
         os.unlink(bundle)
-    count = git_out(repo, "rev-list", "--count", "%s..%s" % (base, branch) if base else branch, check=False)
+    count = git_out(repo, "rev-list", "--count", rng, check=False)
     return branch, int(count or 0)
-
-
-def pull_archive(machine, run_id, dest):
-    rc, data, err = machine.run('tar -C "$BASE"/%s/workspace -czf - .' % shlex.quote(run_id), timeout=900, text=False)
-    if rc != 0:
-        raise NightshiftError("Could not archive the workspace: %s" % err.strip()[-500:])
-    Path(dest).write_bytes(data)
-    return len(data)
 
 
 def fetch_report(machine, run_id):
     """Download report.html; returns the local path or None if not written yet."""
-    text = read_file(machine, run_id, "report.html")
+    text = machine.read_file(run_id, "report.html")
     if not text.strip():
         return None
     out = home() / "reports"

@@ -1,5 +1,6 @@
-"""A complete shift in a real Docker sandbox, driven through the CLI.
-Needs Docker; enable with NIGHTSHIFT_E2E=1."""
+"""A complete shift in a real sandbox, driven through the CLI. Enable with NIGHTSHIFT_E2E=1.
+By default the sandbox is Docker on this computer. With NIGHTSHIFT_E2E_CONTEXT=<kube context>
+it is a pod in that cluster (CI uses a kind cluster)."""
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 IMAGE = os.environ.get("NIGHTSHIFT_E2E_IMAGE", "python:3.12")
+CONTEXT = os.environ.get("NIGHTSHIFT_E2E_CONTEXT")
 
 
 @unittest.skipUnless(os.environ.get("NIGHTSHIFT_E2E"), "set NIGHTSHIFT_E2E=1 to run (needs Docker)")
@@ -26,7 +28,12 @@ class DemoShift(unittest.TestCase):
     def test_demo_shift_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.home = tmp
-            out = self.cli("demo", "--image", IMAGE)
+            on = "local"
+            if CONTEXT:
+                on = "e2e"
+                self.cli("cluster", "add", on, "--context", CONTEXT, "--namespace", "nightshift-e2e", "--create-namespace",
+                         "--cpu", "1", "--memory", "1g", "--storage", "1g")
+            out = self.cli("demo", "--on", on, "--image", IMAGE)
             repo = [l.split(":", 1)[1].strip() for l in out.splitlines() if "Demo repository" in l][0]
             deadline = time.time() + 600
             while True:

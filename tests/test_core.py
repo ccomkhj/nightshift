@@ -93,7 +93,7 @@ class CoreCase(unittest.TestCase):
         self.assertTrue(cm is None or len(str(cm)) + 60 <= 104)
 
     def test_local_listing_without_runs(self):
-        self.assertEqual(core.fetch_states(core.Machine("local")), {})
+        self.assertEqual(core.DockerMachine("local").fetch_states(), {})
 
     def test_file_whitelist(self):
         for ok in ("run.log", "notes.md", "iterations/003/agent.log", "iterations/012/diff.patch", "iterations/final/summary.log"):

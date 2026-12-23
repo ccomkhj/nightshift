@@ -1,0 +1,32 @@
+name: Sandbox image
+# Publishes the built-in sandbox image for clusters, which cannot build it themselves.
+# The reference comes from the same code the client uses, so a client always asks for
+# exactly the image built from the Dockerfile it ships.
+on:
+  push:
+    branches: [main]
+    paths: [nightshift/sandbox/Dockerfile, nightshift/kube.py, .github/workflows/image.yml]
+  workflow_dispatch:
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: ref
+        run: echo "image=$(python3 -c 'from nightshift import core, kube; print(kube.KubeMachine("ci", context="ci").resolve_image(None, open("nightshift/sandbox/Dockerfile").read(), False, print))')" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: nightshift/sandbox
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.ref.outputs.image }}

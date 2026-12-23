@@ -5,8 +5,9 @@ Thanks for helping. The project aims to stay small, dependency-free and easy to 
 ## Development
 
 ```bash
-python -m unittest discover -s tests                 # fast tests, no Docker needed
+python -m unittest discover -s tests                 # fast tests, no Docker or cluster needed
 NIGHTSHIFT_E2E=1 python -m unittest tests.test_e2e   # a complete shift in Docker
+NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=kind-kind python -m unittest tests.test_e2e   # ... as a pod in that cluster
 python -m nightshift demo && python -m nightshift ui # try your change by hand
 ```
 
@@ -18,7 +19,9 @@ Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your 
 |---|---|
 | `nightshift/sandbox/runner.py` | The shift loop. Runs inside the sandbox, standard library only, Python 3.8+. |
 | `nightshift/sandbox/Dockerfile` | The default sandbox image. |
-| `nightshift/core.py` | Machines, SSH transport, launching, reading state, pull. |
+| `nightshift/core.py` | The `Machine` contract, its SSH/Docker backend, launching, listing, pull. |
+| `nightshift/kube.py` | The Kubernetes backend: a shift is a PVC, a Secret and a Job, driven through `kubectl`. |
+| `tests/fake_kubectl.py` | A stand-in for `kubectl` whose pods are local processes, so the fast tests run whole shifts through `kube.py`. |
 | `nightshift/cli.py` | The command line. |
 | `nightshift/server.py`, `nightshift/ui/index.html` | The dashboard: a small JSON API and one HTML file. |
 | `nightshift/demo/` | The toy project and scripted agent behind `nightshift demo`. |
@@ -26,7 +29,9 @@ Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your 
 ## Ground rules
 
 - No runtime dependencies, on the laptop or in the sandbox.
-- The remote machine needs only Docker. Do not add host requirements.
+- The remote machine needs only Docker, a cluster only the user's own `kubectl` access. Do not add host or cluster requirements.
+- Code outside a backend never names Docker, SSH or kubectl: it goes through the `Machine` contract in `core.py`. A new backend implements that contract and nothing else changes.
+- An option a backend cannot honour is an error, never silently ignored.
 - Every change to the loop needs a test in `tests/test_runner.py`; those tests drive the real loop with small scripted agents.
 - Adding an agent means adding a case to `agent_command()` in the runner and its credential names to `AGENT_ENV` in `core.py`.
 

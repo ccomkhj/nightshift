@@ -330,6 +330,7 @@ class Runner:
         self.lock = threading.RLock()
         self.proc = None
         self.stop_requested = False
+        self.interrupted = False
         self.session_start = now()
         self.notes = ROOT / "notes.md"
         self.blocked = ROOT / "BLOCKED.md"
@@ -754,7 +755,11 @@ class Runner:
             except OSError:
                 pass
 
-    def request_stop(self, *_):
+    def request_stop(self, signum=None, *_):
+        """Stop working. A stop is the user's when the STOP file exists (`nightshift stop` writes
+        it first). A bare signal is the machine taking the sandbox away: see run()."""
+        if signum is not None and not (ROOT / "STOP").exists():
+            self.interrupted = True
         self.stop_requested = True
         proc = self.proc
         if proc is not None:
@@ -979,6 +984,13 @@ class Runner:
             import traceback
             self.raw_log(traceback.format_exc())
             status, reason = "failed", "internal error: %r" % exc
+        if self.interrupted and status == "stopped" and not (ROOT / "STOP").exists():
+            # The sandbox is being shut down without a stop request: the host reboots, or a cluster
+            # takes the node away. The session's work is committed. Leave the shift unfinished and
+            # exit non-zero, so that whatever restarts the sandbox continues it.
+            self.log("Sandbox interrupted by the machine; the shift continues when the sandbox restarts", event=True)
+            self.save()
+            sys.exit(143)
         self.finalize(status, reason)
 
 

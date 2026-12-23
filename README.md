@@ -4,9 +4,10 @@
 
 **Give a coding agent a goal before bed. Wake up to a report.**
 
-nightshift runs Claude Code, Codex or Gemini CLI in a Docker sandbox on *your own* machine
-(any box you can SSH into), keeps it working toward one goal until a definition of done is met,
-and sends you an HTML report and a Slack message in the morning.
+nightshift runs Claude Code, Codex or Gemini CLI in a sandbox on *your own* compute: any box you
+can SSH into, or a Kubernetes cluster where every shift gets a pod of exactly the size it needs.
+It keeps the agent working toward one goal until a definition of done is met, and sends you an
+HTML report and a Slack message in the morning.
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [Dashboard](#dashboard) · [Commands](#commands) · [Security](#security-model) · [FAQ](#faq)
 
@@ -43,6 +44,7 @@ nightshift is the missing piece: a small tool that turns *"a machine I can SSH i
 | | |
 |---|---|
 | **Your machines** | Register any SSH destination: an EC2 instance, a GPU workstation, a home server. The only requirement on the machine is Docker. Nothing else is installed there. |
+| **Or your cluster** | Register a Kubernetes namespace and size each shift on its own: `--cpu 32 --memory 128g --gpus 1`. The cluster finds or adds the node, and releases it when the shift ends. Nothing is installed in the cluster. |
 | **A goal, not a prompt** | You state the goal and a definition of done: commands that must exit 0, and optionally criteria in plain words that an independent reviewer session must accept. The agent is not done until they pass. |
 | **Runs without you** | The whole loop lives in the sandbox on the remote machine. Close the laptop, lose Wi-Fi, go to sleep. |
 | **Sandboxed** | The agent gets a disposable container with sudo. It never touches the host, your SSH keys or your GitHub credentials. |
@@ -91,6 +93,25 @@ nightshift pull                 # fetch the result as a local branch: nightshift
 git diff HEAD...nightshift/<id>
 ```
 
+### Run a shift on Kubernetes
+
+A single machine is as big as it is. On a cluster, each shift asks for what it needs.
+
+```bash
+# Once: register a namespace of a cluster your kubectl can already reach.
+nightshift cluster add big --context my-cluster --create-namespace
+
+# Size the sandbox per shift. With a node autoscaler, the node appears for the shift and goes away after it.
+nightshift run "Make import of data/large.parquet at least 3x faster" \
+  -d "python bench/check_speedup.py --min 3.0" --on big --cpu 32 --memory 128g --storage 200g
+
+# Ran out of memory at 3 am? The workspace is on a volume. Continue in a bigger pod.
+nightshift resume --memory 256g
+```
+
+Everything else (`status`, `logs`, `tell`, `stop`, `report`, `pull`, the dashboard) works the same.
+See [Kubernetes](#kubernetes) for how it works and what the cluster needs.
+
 To get the report in Slack, configure it once:
 
 ```bash
@@ -130,6 +151,40 @@ nightshift config slack --webhook https://hooks.slack.com/services/... --test
    needs you (blocked), or you stop it.
 7. **Report.** The agent writes a summary, nightshift renders `report.html` and posts to Slack.
 
+### Kubernetes
+
+A shift on a cluster is three objects in your namespace, and nothing else:
+
+| Object | What it is |
+|---|---|
+| **PersistentVolumeClaim** | The run directory and workspace. It *is* the shift: it outlives every pod. |
+| **Job** | Runs the loop in a pod with the CPU, memory and GPUs you asked for. |
+| **Secret** | The sandbox environment (the agent's credentials). |
+
+- **Sized per shift.** `--cpu`, `--memory`, `--gpus N`, `--storage`. Requests equal limits, so the pod
+  is the last to be evicted. Defaults are 2 CPUs, 8Gi and 20Gi; set your own per cluster with
+  `nightshift cluster add ... --cpu 8 --memory 32g`.
+- **Survives losing the node.** If a spot instance is reclaimed or a node is drained, the Job starts
+  a new pod on the same volume and the shift continues after its last committed session. Such
+  interruptions do not count as failures. This makes cheap spot GPUs usable for overnight work.
+- **Costs nothing when done.** When the loop ends the pod ends, and the autoscaler can remove the
+  node. Reading the report or pulling the branch later starts a tiny short-lived pod on the volume.
+- **Tells you why it waits.** While the cluster finds a node, `nightshift run` and `nightshift status`
+  show the scheduler's own message. A shift killed for memory says so, with the command to resume bigger.
+- **No cluster access from the sandbox.** The pod gets no service account token.
+- **Your kubectl.** nightshift calls the `kubectl` you already use, so SSO and exec plugins work. The
+  context is pinned at `cluster add`; nightshift never follows `kubectl config current-context`.
+
+What the cluster needs: a default StorageClass (or `--storage-class`), and permission for you to
+create Jobs, PersistentVolumeClaims, Secrets and Pods and to `exec` in the namespace.
+`nightshift machine check` verifies this. For node pools, use `--node-selector pool=agents` and
+`--toleration dedicated=agents:NoSchedule` at `cluster add`. Anything else in the pod spec
+(a `runtimeClassName` such as gVisor, `imagePullSecrets`, a priority class) goes through
+`--pod-patch FILE.json`.
+
+The sandbox image is pulled from `ghcr.io/ccomkhj/nightshift-sandbox`. A cluster cannot build a
+`.nightshift/Dockerfile`: build and push that image yourself and pass `--image`.
+
 ### The definition of done
 
 This is the part that makes overnight runs worth it. An agent that decides for itself when it is
@@ -152,8 +207,8 @@ assets, so it can be attached, archived or opened offline.
 ## Dashboard
 
 `nightshift ui` opens a local dashboard at `http://localhost:7777`. It has no backend of its own:
-it reads the state of your shifts over SSH, so there is nothing to deploy and nothing to keep
-running. From it you can:
+it reads the state of your shifts over SSH or kubectl, so there is nothing to deploy and nothing to
+keep running. From it you can:
 
 - see every shift on every machine, including shifts your teammates started on a shared box
 - watch the definition of done turn green, session by session
@@ -169,14 +224,16 @@ nightshift machine add NAME DEST     register a machine (user@host or an ssh con
 nightshift machine check [NAME]      check SSH, Docker, CPUs, memory, disk, GPU
 nightshift machine setup NAME        install Docker on the machine
 nightshift machine ls | rm | default
+nightshift cluster add NAME          register a Kubernetes namespace (--context, -n, --cpu, --memory, ...)
 
-nightshift run [GOAL]                start a shift (see options below)
+nightshift run [GOAL] [--json]       start a shift (see options below)
 nightshift ls                        list shifts on all machines
 nightshift status [ID] [-w]          definition of done, sessions, budget
 nightshift logs [ID] [-f]            the shift log; --session N for one agent session
 nightshift tell "MESSAGE"            steer the agent; it reads this at its next session
 nightshift stop [ID]                 stop now, keep the work, write the report
 nightshift resume [ID] -b 2h         continue a finished or stopped shift with more budget
+                                     (on a cluster also: --cpu, --memory, --gpus, --storage)
 nightshift report [ID] [--open]      download the HTML report
 nightshift pull [ID]                 fetch the result into your repo as branch nightshift/<id>
 nightshift shell [ID]                open a shell inside the running sandbox
@@ -187,6 +244,16 @@ nightshift demo                      a complete shift with a scripted agent, no 
 ```
 
 `ID` can be a prefix and defaults to the most recent shift.
+
+A script should not parse the banner of `run` or rely on "the most recent shift": another shift
+may start in between. `run --json` prints the shift's record, so the script can address exactly
+the shift it started:
+
+```bash
+record=$(nightshift run --json --on "$machine" --repo "$checkout" --goal-file "$spec") || exit 1
+id=$(printf '%s' "$record" | jq -er '.id') || exit 1
+nightshift status "$id" --json
+```
 
 ### `nightshift run` options
 
@@ -199,17 +266,21 @@ nightshift demo                      a complete shift with a scripted agent, no 
 | `-b, --budget` | `8h` | Time budget: `90m`, `8h`, `1h30m`, `2d`. |
 | `--max-sessions N` | | Stop after N agent sessions. |
 | `--max-cost USD` | | Stop when the agent's reported cost reaches this (Claude Code reports cost). |
-| `--on MACHINE` | default machine | `local` runs in Docker on this computer. |
+| `--on MACHINE` | default machine | A machine or cluster. `local` runs in Docker on this computer. |
 | `--agent` | `claude` | `claude`, `codex` or `gemini`. |
 | `--agent-cmd CMD` | | Any other agent: a command that reads the prompt on stdin. |
 | `--model NAME` | | Passed to the agent. |
 | `--setup CMD` | | Runs once in the sandbox before work starts, e.g. `pip install -e .[dev]`. |
 | `-e, --env NAME[=VALUE]` | | Pass an environment variable into the sandbox (repeatable). |
 | `--image IMAGE` | built-in | Use your own image (needs python3, git, bash and the agent CLI). |
-| `--gpus all` | | Give the sandbox GPUs. |
-| `--docker-arg ARG` | | Anything else for `docker run`, e.g. `--docker-arg=--memory=32g`. |
+| `--cpu N` / `--memory SIZE` | cluster: 2 / 8Gi | Size of the sandbox, e.g. `--cpu 16 --memory 64g`. On a Docker machine these are limits. |
+| `--gpus N` | | Give the sandbox GPUs. On a Docker machine `all` works too. |
+| `--storage SIZE` | cluster: 20Gi | Size of the workspace volume (clusters). |
+| `--docker-arg ARG` | | Anything else for `docker run`, e.g. `--docker-arg=--network=none` (Docker machines). |
+| `--pod-patch FILE` | | JSON merged into the pod spec; a `container` key is merged into the sandbox container (clusters). |
 | `--session-timeout` | `45m` | Longest a single agent session may run. |
 | `--no-repo` | | Start from an empty workspace. |
+| `--json` | | Print only the shift's record (`id`, `branch`, `upstream_sha`, ...) as JSON on stdout; progress goes to stderr. On failure stdout stays empty. Cannot be combined with `--follow`. |
 
 ### Credentials
 
@@ -271,7 +342,10 @@ exactly what the boundary is:
   until *you* run `nightshift pull`, review the diff and merge.
 - **Network:** the sandbox has outbound network access by default, because the agent must reach
   its API and usually a package index. Restrict it with `--docker-arg=--network=...` if you need to.
-- **Not a hardened jail:** this is Docker isolation. It protects against mistakes, not against a
+- **On a cluster:** the pod has no service account token, so the agent cannot talk to the
+  Kubernetes API. Credentials live in a Secret in your namespace. Add a NetworkPolicy or a sandboxed
+  runtime (`--pod-patch` with `runtimeClassName`) as your cluster allows.
+- **Not a hardened jail:** this is container isolation. It protects against mistakes, not against a
   determined attacker with a container escape. Do not point an agent at untrusted repositories
   on a machine that holds things you cannot afford to lose.
 - **The dashboard** listens on `127.0.0.1` only and rejects cross-site requests.
@@ -295,32 +369,51 @@ sessions fail fast; nightshift backs off and retries instead of burning the nigh
 **What if the machine reboots or the container crashes?**
 If the sandbox process crashes, Docker restarts it and the shift continues from its last
 committed session. After a reboot the shift shows as `lost`; `nightshift resume` restarts it with
-workspace and notes intact.
+workspace and notes intact. On a cluster a lost node is replaced without you: the Job starts a new
+pod on the same volume.
+
+**The machine is too small for my job.**
+Use a cluster: `nightshift cluster add`, then size each shift with `--cpu`, `--memory`, `--gpus`
+and `--storage`. See [Kubernetes](#kubernetes).
 
 **Can my team use one shared machine?**
 Yes. Everyone registers the same machine. Shifts are stored on the machine, so `nightshift ls`
 and the dashboard show everybody's shifts.
 
 **Does the remote machine need my repo, GitHub access or Python?**
-No. Only Docker. Everything else travels over your SSH connection.
+No. Only Docker. Everything else travels over your SSH connection. A cluster needs nothing
+installed either: everything travels through `kubectl`.
 
 **Windows?**
 Use WSL. The remote machine must run Linux.
 
 ## Status and roadmap
 
-nightshift is new. The shift loop, both transports (SSH and local), the dashboard, reports and
-Slack delivery are covered by tests, including a complete Docker shift in CI. The Claude Code
+nightshift is new. The shift loop, the backends (SSH, local Docker, Kubernetes), the dashboard,
+reports and Slack delivery are covered by tests, including a complete shift in Docker and one on a
+kind cluster in CI. The Kubernetes backend has not yet been run on a managed cluster (EKS, GKE)
+with autoscaling and spot nodes. The Claude Code
 adapter has been run for real; the Codex and Gemini adapters follow their documented
 non-interactive modes and need more field testing. Reports of what breaks are very welcome.
 
-Planned next:
+Where this is going. A cluster turns "one agent on one box" into a fleet, and most of the plan
+builds on that:
 
-- parallel attempts at the same goal with automatic selection of the best one
-- metric goals (`--maximize "python bench.py"`) with a leaderboard of attempts
-- scheduled shifts (`--at 23:00`) and a queue per machine
+- **Tournaments:** `--attempts 8` runs the same goal as eight pods with different models or
+  strategies; the definition of done and a metric pick the winner, the rest are deleted
+- **Metric goals:** `--maximize "python bench.py"` with a leaderboard of attempts
+- **Forked workspaces:** volume snapshots, so attempts start from a prepared workspace (dependencies
+  installed, data downloaded) instead of from zero
+- **Self-sizing:** the agent asks for a bigger sandbox ("this needs 200 GB RAM" or "now I need a GPU")
+  and the shift moves itself there; an out-of-memory kill resumes bigger automatically, up to a cap
+- **Right-sized phases:** a small pod while the agent thinks and edits, a large one only while it
+  trains or benchmarks
+- **A control plane in the cluster:** a shared team dashboard, a queue with quotas and priorities,
+  scheduled shifts (`--at 23:00`, nightly maintenance goals), shifts started from a Linear or GitHub issue
+- **Cost in the report:** node-hours and agent spend per shift, with a budget in dollars across both
+- **Images built in the cluster** from `.nightshift/Dockerfile` (BuildKit), no registry setup by hand
+- **Network allowlists** as NetworkPolicy, and a hardened runtime (gVisor, Kata) by default where available
 - optional pull request creation when a shift succeeds
-- network allowlists for the sandbox
 - Discord, email and Linear/GitHub issue notifications
 
 ## Contributing
@@ -332,8 +425,8 @@ NIGHTSHIFT_E2E=1 python -m unittest tests.test_e2e  # a complete shift in Docker
 ```
 
 The code is small on purpose: `nightshift/sandbox/runner.py` is the loop that runs in the
-sandbox, `core.py` is everything that talks to machines, `cli.py` and `server.py` + `ui/index.html`
-are the two front ends. See [CONTRIBUTING.md](CONTRIBUTING.md).
+sandbox, `core.py` defines what a machine is and implements it for SSH and Docker, `kube.py`
+implements it for Kubernetes, `cli.py` and `server.py` + `ui/index.html` are the two front ends. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

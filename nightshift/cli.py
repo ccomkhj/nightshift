@@ -1,5 +1,6 @@
 """nightshift command line."""
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -63,50 +64,42 @@ def progress(st):
 # machine
 # ----------------------------------------------------------------------------
 
-def describe_machine(info):
-    docker = info.get("docker")
-    if docker in ("docker", "sudo docker"):
-        d = green("Docker " + (info.get("docker_version") or "ok")) + (dim(" (via sudo)") if docker.startswith("sudo") else "")
-    elif docker == "denied":
-        d = red("Docker installed, but this user cannot use it")
+def register(cfg, machine, make_default):
+    """Probe a machine or cluster, print what was found and save it."""
+    info = machine.check()
+    ok("Reachable (%s)" % info["facts"])
+    if info["ok"]:
+        ok(info["status"])
     else:
-        d = red("Docker not installed")
-    parts = [info.get("os", "?"), "%s CPUs" % (info.get("cpus") or "?"), "%s GB RAM" % info.get("mem_gb"),
-             "%s GB free" % info.get("disk_gb")]
-    if info.get("gpu"):
-        parts.append("GPU " + info["gpu"])
-    return d, ", ".join(parts)
+        print("  %s %s" % (red("✗"), info["status"]))
+        print("\n  Fix it with:  " + bold(info["hint"]))
+    cfg["machines"][machine.name] = machine.to_dict()
+    if make_default or not cfg.get("default_machine"):
+        cfg["default_machine"] = machine.name
+    core.save_config(cfg)
+    print("\n%s registered%s." % (bold(machine.name), " (default)" if cfg["default_machine"] == machine.name else ""))
+    print("Start a shift:  " + bold('nightshift run --goal "..." --done-when "<command that must pass>"'))
+
+
+def check_name(name):
+    if name == "local":
+        raise NightshiftError("'local' is built in: use `--on local` to run on this computer.")
 
 
 def cmd_machine(args):
     cfg = core.load_config()
     if args.action == "add":
-        if args.name == "local":
-            raise NightshiftError("'local' is built in: use `--on local` to run on this computer.")
-        m = core.Machine(args.name, dest=args.dest, port=args.port, identity=args.identity)
+        check_name(args.name)
         print("Checking %s ..." % bold(args.dest))
-        info = core.check_machine(m)
-        d, facts = describe_machine(info)
-        ok("SSH works (%s)" % facts)
-        if info.get("docker") in ("docker", "sudo docker"):
-            ok(d)
-            m.docker = info["docker"]
-        else:
-            print("  %s %s" % (red("✗"), d))
-            print("\n  Install Docker there with:  " + bold("nightshift machine setup %s" % args.name))
-        cfg["machines"][args.name] = m.to_dict()
-        if args.default or not cfg.get("default_machine"):
-            cfg["default_machine"] = args.name
-        core.save_config(cfg)
-        print("\nMachine %s registered%s." % (bold(args.name), " (default)" if cfg["default_machine"] == args.name else ""))
-        print("Start a shift:  " + bold('nightshift run --goal "..." --done-when "<command that must pass>"'))
+        register(cfg, core.DockerMachine(args.name, dest=args.dest, port=args.port, identity=args.identity), args.default)
     elif args.action == "ls":
         if not cfg["machines"]:
-            print("No machines yet. Add one:  nightshift machine add NAME user@host")
+            print("Nothing registered yet. Add a machine:  nightshift machine add NAME user@host\n"
+                  "or a Kubernetes cluster:               nightshift cluster add NAME --context CONTEXT")
             return
-        for name, m in sorted(cfg["machines"].items()):
+        for name in sorted(cfg["machines"]):
             star = "*" if cfg.get("default_machine") == name else " "
-            print("%s %-16s %s%s" % (star, bold(name), m["dest"], "  -p %s" % m["port"] if m.get("port") else ""))
+            print("%s %-16s %s" % (star, bold(name), core.get_machine(name, cfg).describe()))
     elif args.action == "rm":
         if cfg["machines"].pop(args.name, None) is None:
             raise NightshiftError("Unknown machine '%s'" % args.name)
@@ -123,45 +116,103 @@ def cmd_machine(args):
         names = [args.name] if args.name else (sorted(cfg["machines"]) or ["local"])
         for name in names:
             try:
-                info = core.check_machine(core.get_machine(name, cfg))
-                d, facts = describe_machine(info)
-                print("%s  %s  %s" % (bold(name.ljust(14)), d, dim(facts)))
+                info = core.get_machine(name, cfg).check()
+                print("%s  %s  %s" % (bold(name.ljust(14)), (green if info["ok"] else red)(info["status"]), dim(info["facts"])))
             except NightshiftError as exc:
                 print("%s  %s" % (bold(name.ljust(14)), red(str(exc).splitlines()[0])))
     elif args.action == "setup":
         m = core.get_machine(args.name, cfg)
+        if m.kind != "docker":
+            raise NightshiftError("'%s' is a cluster: there is nothing to install on it." % args.name)
         print("Installing Docker on %s with the official get.docker.com script ..." % bold(args.name))
-        rc = core.install_docker(m)
+        rc = m.install_docker()
         if rc != 0:
             raise NightshiftError("Docker installation failed (exit %d)." % rc)
         # group membership needs a fresh login: drop the shared SSH connection
         if not m.is_local:
             subprocess.run(m.ssh_argv()[:-1] + ["-O", "exit", m.dest], stderr=subprocess.DEVNULL)
-        info = core.check_machine(m)
-        cfg["machines"][args.name]["docker"] = info["docker"] if info["docker"] in ("docker", "sudo docker") else "docker"
+        info = m.check()
+        cfg["machines"][args.name] = m.to_dict()
         core.save_config(cfg)
-        ok(describe_machine(info)[0])
+        (ok if info["ok"] else print)(info["status"])
+
+
+def pairs(items, flag):
+    out = {}
+    for item in items or []:
+        if "=" not in item:
+            raise NightshiftError("%s takes KEY=VALUE (got '%s')" % (flag, item))
+        k, v = item.split("=", 1)
+        out[k] = v
+    return out
+
+
+def parse_toleration(text):
+    """KEY[=VALUE][:EFFECT], the form `kubectl taint` uses."""
+    body, _, effect = text.partition(":")
+    key, eq, value = body.partition("=")
+    tol = {"key": key, "operator": "Equal" if eq else "Exists"}
+    if eq:
+        tol["value"] = value
+    if effect:
+        tol["effect"] = effect
+    return tol
+
+
+def cmd_cluster(args):
+    from . import kube
+    cfg = core.load_config()
+    check_name(args.name)
+    context = args.context or kube.current_context()
+    size = {k: v for k, v in (("cpu", args.cpu), ("memory", args.memory), ("storage", args.storage)) if v}
+    m = kube.KubeMachine(args.name, context=context, namespace=args.namespace, image=args.image,
+                         storage_class=args.storage_class, node_selector=pairs(args.node_selector, "--node-selector"),
+                         tolerations=[parse_toleration(t) for t in args.toleration], size=size,
+                         gpu_resource=args.gpu_resource)
+    m.sandbox_size({})  # the defaults must be readable sizes
+    print("Checking cluster %s, namespace %s ..." % (bold(context), bold(m.namespace)))
+    if args.create_namespace:
+        rc, _, err = m.kubectl(["create", "namespace", m.namespace])
+        if rc != 0 and "AlreadyExists" not in err:
+            raise NightshiftError("Could not create namespace %s:\n%s" % (m.namespace, err.strip()))
+    register(cfg, m, args.default)
 
 
 # ----------------------------------------------------------------------------
 # run
 # ----------------------------------------------------------------------------
 
+def read_pod_patch(path):
+    if not path:
+        return None
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError) as exc:
+        raise NightshiftError("--pod-patch %s: %s" % (path, exc))
+
+
 def cmd_run(args):
+    if args.json and args.follow:
+        raise NightshiftError("--json and --follow cannot be combined: follow the log with `nightshift logs -f ID`.")
     goal = " ".join(args.goal_words) if args.goal_words else args.goal
     if args.goal_file:
         goal = Path(args.goal_file).read_text()
     if not goal:
         raise NightshiftError('Give the agent a goal:  nightshift run --goal "Make the test suite pass" --done-when "pytest -q"')
     machine = core.get_machine(args.on)
-    print(bold("\n  nightshift") + dim("  starting a shift on %s\n" % machine.name))
-    record = core.launch(
-        machine, goal, checks=args.done_when, criteria=args.criteria, budget=args.budget,
-        max_iterations=args.max_sessions, max_cost=args.max_cost, agent=args.agent, agent_cmd=args.agent_cmd,
-        model=args.model, image=args.image, setup=args.setup, protect=args.protect, env=args.env,
-        docker_args=args.docker_arg, gpus=args.gpus, repo_dir=args.repo, no_repo=args.no_repo,
-        iteration_timeout=args.session_timeout, say=say)
-    ok("Shift started: %s" % bold(record["id"]))
+    with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+        print(bold("\n  nightshift") + dim("  starting a shift on %s\n" % machine.name))
+        record = core.launch(
+            machine, goal, checks=args.done_when, criteria=args.criteria, budget=args.budget,
+            max_iterations=args.max_sessions, max_cost=args.max_cost, agent=args.agent, agent_cmd=args.agent_cmd,
+            model=args.model, image=args.image, setup=args.setup, protect=args.protect, env=args.env,
+            docker_args=args.docker_arg, gpus=args.gpus, cpu=args.cpu, memory=args.memory, storage=args.storage,
+            pod_patch=read_pod_patch(args.pod_patch), repo_dir=args.repo, no_repo=args.no_repo,
+            iteration_timeout=args.session_timeout, say=say)
+        ok("Shift started: %s" % bold(record["id"]))
+    if args.json:
+        print(json.dumps(record, indent=1))
+        return
     print()
     print("  %s  %s" % (dim("Goal     "), goal.strip().splitlines()[0][:100]))
     for chk in args.done_when:
@@ -176,7 +227,7 @@ def cmd_run(args):
     print()
     print(dim("  The shift runs on %s by itself. You can close your laptop.\n" % machine.name))
     if args.follow:
-        return follow_logs(machine, record["id"])
+        return machine.follow_logs(record["id"])
 
 
 # ----------------------------------------------------------------------------
@@ -239,10 +290,10 @@ def print_status(st):
 def cmd_status(args):
     machine, rid = core.find_run(args.id)
     if args.json:
-        print(json.dumps(core.get_state(machine, rid), indent=1))
+        print(json.dumps(machine.get_state(rid), indent=1))
         return
     while True:
-        st = core.get_state(machine, rid)
+        st = machine.get_state(rid)
         if args.watch:
             sys.stdout.write("\033[2J\033[H")
         print_status(st)
@@ -251,26 +302,19 @@ def cmd_status(args):
         time.sleep(5)
 
 
-def follow_logs(machine, rid):
-    try:
-        return machine.stream('tail -n 200 -F "$BASE"/%s/run.log 2>/dev/null' % rid)
-    except KeyboardInterrupt:
-        return 0
-
-
 def cmd_logs(args):
     machine, rid = core.find_run(args.id)
     if args.follow:
-        return follow_logs(machine, rid)
+        return machine.follow_logs(rid)
     rel = "run.log" if args.session is None else "iterations/%03d/agent.log" % args.session
-    sys.stdout.write(core.read_file(machine, rid, rel, tail_bytes=args.bytes) or "(nothing logged yet)\n")
+    sys.stdout.write(machine.read_file(rid, rel, tail_bytes=args.bytes) or "(nothing logged yet)\n")
 
 
 def cmd_report(args):
     machine, rid = core.find_run(args.id)
     path = core.fetch_report(machine, rid)
     if not path:
-        st = core.get_state(machine, rid)
+        st = machine.get_state(rid)
         print("The report is written when the shift ends. Current status: %s" % status_text(st["status"]))
         print("See progress with:  nightshift status %s" % rid)
         return 1
@@ -282,7 +326,7 @@ def cmd_report(args):
 def cmd_pull(args):
     machine, rid = core.find_run(args.id)
     if args.archive:
-        size = core.pull_archive(machine, rid, args.archive)
+        size = machine.pull_archive(rid, args.archive)
         print("Workspace saved to %s (%.1f MB)" % (args.archive, size / 1e6))
         return
     branch, count = core.pull(machine, rid, args.repo)
@@ -297,21 +341,22 @@ def cmd_pull(args):
 def cmd_stop(args):
     machine, rid = core.find_run(args.id)
     print("Stopping %s (the agent is interrupted and a report is written) ..." % rid)
-    core.stop(machine, rid)
+    machine.stop(rid)
     print("Stopped. Work so far is kept:  nightshift pull %s   |   continue later:  nightshift resume %s" % (rid, rid))
 
 
 def cmd_tell(args):
     machine, rid = core.find_run(args.id)
-    core.tell(machine, rid, args.message)
+    machine.tell(rid, args.message)
     print("Delivered. The agent reads it at the start of its next session.")
 
 
 def cmd_resume(args):
     machine, rid = core.find_run(args.id)
     if args.message:
-        core.tell(machine, rid, args.message)
-    core.resume(machine, rid, args.budget)
+        machine.tell(rid, args.message)
+    opts = {k: v for k, v in (("cpu", args.cpu), ("memory", args.memory), ("gpus", args.gpus), ("storage", args.storage)) if v}
+    machine.resume(rid, args.budget, opts)
     print("Shift %s resumed with %s more. Follow it:  nightshift logs -f %s" % (rid, fmt_dur(core.parse_duration(args.budget)), rid))
 
 
@@ -324,8 +369,8 @@ def cmd_rm(args):
 
 def cmd_shell(args):
     machine, rid = core.find_run(args.id)
-    script = "$DOCKER exec -it -w /workspace nightshift-%s bash" % rid
-    os.execvp(machine.argv(script, tty=True)[0], machine.argv(script, tty=True))
+    argv = machine.shell_argv(rid)
+    os.execvp(argv[0], argv)
 
 
 def cmd_ui(args):
@@ -390,6 +435,7 @@ def build_parser():
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""\
 quick start:
   nightshift machine add mybox ubuntu@my-ec2-host        register a machine you can SSH into
+  nightshift cluster add big --context my-cluster        ... or a Kubernetes cluster: any size, per shift
   nightshift run --goal "Make CI green" --done-when "make test" --budget 8h
   nightshift ui                                          watch it in the browser
   nightshift report --open && nightshift pull            the next morning
@@ -417,6 +463,25 @@ quick start:
     a.add_argument("name")
     m.set_defaults(func=cmd_machine)
 
+    k = sub.add_parser("cluster", help="register a Kubernetes cluster (then use `nightshift machine ls|check|rm|default`)")
+    ks = k.add_subparsers(dest="action", metavar="<action>")
+    ks.required = True
+    a = ks.add_parser("add", help="register a namespace of a cluster your kubectl can reach")
+    a.add_argument("name", help="a short name you choose, e.g. big")
+    a.add_argument("--context", help="kube context (default: kubectl's current context; it is pinned at registration)")
+    a.add_argument("-n", "--namespace", default="nightshift", help="namespace for shifts (default nightshift)")
+    a.add_argument("--create-namespace", action="store_true", help="create the namespace if it does not exist")
+    a.add_argument("--image", help="default sandbox image for this cluster")
+    a.add_argument("--storage-class", help="StorageClass for workspaces (default: the cluster's default)")
+    a.add_argument("--node-selector", action="append", default=[], metavar="KEY=VALUE", help="run sandboxes only on matching nodes (repeatable)")
+    a.add_argument("--toleration", action="append", default=[], metavar="KEY[=VALUE][:EFFECT]", help="tolerate a node taint (repeatable)")
+    a.add_argument("--cpu", help="default CPUs per sandbox (default 2)")
+    a.add_argument("--memory", help="default memory per sandbox (default 8Gi)")
+    a.add_argument("--storage", help="default workspace volume size (default 20Gi)")
+    a.add_argument("--gpu-resource", help="resource name of a GPU (default nvidia.com/gpu)")
+    a.add_argument("--default", action="store_true", help="make this the default machine")
+    k.set_defaults(func=cmd_cluster)
+
     r = sub.add_parser("run", help="start a shift: an agent works toward a goal in a sandbox")
     r.add_argument("goal_words", nargs="*", metavar="GOAL", help="the goal (or use --goal / --goal-file)")
     r.add_argument("-g", "--goal")
@@ -437,12 +502,17 @@ quick start:
                    help="path the agent may not change, e.g. tests/ (changes are reverted; repeatable)")
     r.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]", help="pass an environment variable into the sandbox")
     r.add_argument("--image", help="use this Docker image instead of the default sandbox image")
-    r.add_argument("--gpus", metavar="all|N", help="give the sandbox GPUs (docker --gpus)")
-    r.add_argument("--docker-arg", action="append", default=[], metavar="ARG", help="extra argument for docker run (repeatable)")
+    r.add_argument("--cpu", metavar="N", help="CPUs for the sandbox, e.g. 16")
+    r.add_argument("--memory", metavar="SIZE", help="memory for the sandbox, e.g. 64g")
+    r.add_argument("--gpus", metavar="N|all", help="GPUs for the sandbox (a number on a cluster)")
+    r.add_argument("--storage", metavar="SIZE", help="size of the workspace volume, e.g. 200g (clusters)")
+    r.add_argument("--docker-arg", action="append", default=[], metavar="ARG", help="extra argument for docker run (repeatable; Docker machines)")
+    r.add_argument("--pod-patch", metavar="FILE", help="JSON merged into the pod spec; a 'container' key is merged into the sandbox container (clusters)")
     r.add_argument("--session-timeout", default="45m", help="longest a single agent session may take (default 45m)")
     r.add_argument("--repo", default=".", help="repository to send (default: current directory)")
     r.add_argument("--no-repo", action="store_true", help="start from an empty workspace")
     r.add_argument("--follow", action="store_true", help="follow the log after starting")
+    r.add_argument("--json", action="store_true", help="print only the shift's record as JSON (progress goes to stderr)")
     r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("ls", help="list shifts on all machines")
@@ -476,6 +546,10 @@ quick start:
     s = with_id("resume", "continue a finished or stopped shift with more budget", cmd_resume)
     s.add_argument("-b", "--budget", default="2h", help="extra time (default 2h)")
     s.add_argument("-m", "--message", help="guidance for the agent")
+    s.add_argument("--cpu", metavar="N", help="continue with this many CPUs (clusters)")
+    s.add_argument("--memory", metavar="SIZE", help="continue with this much memory, e.g. after running out (clusters)")
+    s.add_argument("--gpus", metavar="N", help="continue with this many GPUs (clusters)")
+    s.add_argument("--storage", metavar="SIZE", help="grow the workspace volume (clusters)")
     s = sub.add_parser("rm", help="delete shifts and their sandboxes")
     s.add_argument("ids", nargs="+")
     s.set_defaults(func=cmd_rm)

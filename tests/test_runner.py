@@ -137,6 +137,38 @@ class LoopCase(unittest.TestCase):
         self.assertEqual((self.ws / "tests" / "test_a.py").read_text(), "assert False\n")
         self.assertTrue((self.ws / "tests" / "test_new.py").exists())
 
+    def test_a_bare_sigterm_interrupts_and_the_restart_continues(self):
+        # the machine takes the sandbox away (no STOP file): not a user stop, the shift must survive it
+        import signal
+        cmd = self.agent("""
+            import signal, time
+            if n == 1:
+                pathlib.Path('half.txt').write_text('x')
+                os.kill(os.getppid(), signal.SIGTERM)
+                time.sleep(30)
+            pathlib.Path('done.txt').write_text('x')
+        """)
+        spec = {"id": "t1", "goal": "Do the thing", "checks": [{"name": "c", "cmd": "test -f done.txt"}], "criteria": [],
+                "budget_seconds": 120, "agent": {"kind": "custom", "cmd": cmd}, "retry_backoff": 0, "no_summary": True}
+        (self.root / "spec.json").write_text(json.dumps(spec))
+        old = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.Runner().run()
+                self.assertEqual(ctx.exception.code, 143)
+                st = json.loads((self.root / "state.json").read_text())
+                self.assertEqual(st["status"], "running")          # not finished, not "stopped"
+                self.assertFalse((self.root / "report.html").exists())
+                self.assertTrue((self.ws / "half.txt").exists())   # the interrupted session's work is kept
+                runner.Runner().run()                              # the sandbox restarts
+        finally:
+            signal.signal(signal.SIGTERM, old[0])
+            signal.signal(signal.SIGINT, old[1])
+        st = json.loads((self.root / "state.json").read_text())
+        self.assertEqual(st["status"], "succeeded")
+        self.assertEqual(st["iterations"][0]["status"], "interrupted")
+
     def test_blocked_stops_the_shift(self):
         cmd = self.agent("pathlib.Path('w').write_text('x'); (pathlib.Path(os.environ['NIGHTSHIFT_NOTES']).parent / 'BLOCKED.md').write_text('Need the staging DB password')")
         st = self.shift(cmd, checks=[{"name": "c", "cmd": "false"}])

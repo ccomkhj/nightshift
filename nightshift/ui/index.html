@@ -132,6 +132,11 @@ input:focus,textarea:focus,select:focus{outline:2px solid var(--accent);outline-
     <div><label>Agent</label><select name="agent"><option>claude</option><option>codex</option><option>gemini</option></select></div>
     <div><label>Budget</label><input name="budget" value="8h"></div>
   </div>
+  <div class="row">
+    <div><label>CPUs <small>optional</small></label><input name="cpu" placeholder="16"></div>
+    <div><label>Memory <small>optional</small></label><input name="memory" placeholder="64g"></div>
+    <div><label>GPUs <small>optional</small></label><input name="gpus" placeholder="1"></div>
+  </div>
   <label>Repository on this computer <small>empty = start from an empty workspace</small></label>
   <input name="repo" class="mono" placeholder="/path/to/your/repo">
   <label>Protected paths <small>the agent may not change these, e.g. tests/ (space separated)</small></label>
@@ -297,7 +302,7 @@ async function refresh(){
     S.runs = data.runs; S.meta = data;
     $('#version').textContent = 'v' + data.version;
     const errs = Object.entries(data.errors || {});
-    $('#warn').innerHTML = errs.map(([m]) => `<div class="warnbox">Cannot reach machine <b>${esc(m)}</b> over SSH.</div>`).join('');
+    $('#warn').innerHTML = errs.map(([m]) => `<div class="warnbox">Cannot reach machine <b>${esc(m)}</b>.</div>`).join('');
     if(S.sel && !S.runs.find(r => r.id === S.sel)) { S.sel = null; S.run = null; }
     if(!S.sel && S.runs.length && !S.userCleared){ select(S.runs[0].id, true); }
     renderRuns();
@@ -348,7 +353,7 @@ $('#newForm').addEventListener('submit', async ev => {
   $('#newGo').disabled = true; $('#jobErr').textContent = ''; $('#jobLog').innerHTML = '<span class="spin"></span> Contacting the machine ...';
   try{
     const {job} = await api('/api/runs', {goal: f.goal.value, checks: lines(f.checks.value), criteria: lines(f.criteria.value), machine: f.machine.value,
-      agent: f.agent.value, budget: f.budget.value, repo: f.repo.value.trim(), protect: f.protect.value.split(/\s+/).filter(Boolean)});
+      agent: f.agent.value, budget: f.budget.value, cpu: f.cpu.value.trim(), memory: f.memory.value.trim(), gpus: f.gpus.value.trim(), repo: f.repo.value.trim(), protect: f.protect.value.split(/\s+/).filter(Boolean)});
     for(;;){
       await new Promise(r => setTimeout(r, 800));
       const j = await api('/api/jobs/' + job);

@@ -1,4 +1,4 @@
-"""The local dashboard: a tiny HTTP server that reads shift state over SSH.
+"""The local dashboard: a tiny HTTP server that reads shift state from your machines.
 
 It binds to 127.0.0.1, keeps no database, and holds no state of its own: every
 view is derived from the run directories on your machines.
@@ -82,7 +82,7 @@ def machine_for(run_id):
 
 
 def api_run(run_id):
-    return CACHE.get("run:" + run_id, 1.5, lambda: core.get_state(machine_for(run_id), run_id))
+    return CACHE.get("run:" + run_id, 1.5, lambda: machine_for(run_id).get_state(run_id))
 
 
 def start_job(payload):
@@ -99,7 +99,8 @@ def start_job(payload):
                 agent=payload.get("agent") or "claude", model=payload.get("model") or None,
                 protect=[p for p in payload.get("protect", []) if p.strip()], setup=payload.get("setup") or None,
                 repo_dir=payload.get("repo") or ".", no_repo=not payload.get("repo"),
-                max_cost=payload.get("max_cost") or None, say=lambda m: job["lines"].append(m.strip()))
+                max_cost=payload.get("max_cost") or None, cpu=payload.get("cpu") or None,
+                memory=payload.get("memory") or None, gpus=payload.get("gpus") or None, say=lambda m: job["lines"].append(m.strip()))
             job["run_id"] = rec["id"]
             CACHE.clear()
         except NightshiftError as exc:
@@ -163,10 +164,10 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send(400, {"error": "file not allowed"})
                     tail = int((q.get("tail") or ["300000"])[0])
                     text = CACHE.get("file:%s:%s:%d" % (rid, rel, tail), 1.5,
-                                     lambda: core.read_file(machine_for(rid), rid, rel, tail_bytes=min(tail, 2000000)))
+                                     lambda: machine_for(rid).read_file(rid, rel, tail_bytes=min(tail, 2000000)))
                     return self.send(200, text, "text/plain")
                 if parts[3] == "report":
-                    text = core.read_file(machine_for(rid), rid, "report.html")
+                    text = machine_for(rid).read_file(rid, "report.html")
                     if not text.strip():
                         return self.send(404, "<p style='font-family:sans-serif;padding:24px'>The report is written when the shift ends.</p>", "text/html")
                     return self.send(200, text, "text/html")
@@ -192,15 +193,15 @@ class Handler(BaseHTTPRequestHandler):
                 rid, action = parts[2], parts[3]
                 machine = machine_for(rid)
                 if action == "stop":
-                    core.stop(machine, rid)
+                    machine.stop(rid)
                 elif action == "tell":
                     if not (payload.get("text") or "").strip():
                         return self.send(400, {"error": "empty message"})
-                    core.tell(machine, rid, payload["text"])
+                    machine.tell(rid, payload["text"])
                 elif action == "resume":
                     if (payload.get("text") or "").strip():
-                        core.tell(machine, rid, payload["text"])
-                    core.resume(machine, rid, payload.get("budget") or "2h")
+                        machine.tell(rid, payload["text"])
+                    machine.resume(rid, payload.get("budget") or "2h")
                 elif action == "remove":
                     core.remove(machine, rid)
                     RUN_MACHINE.pop(rid, None)

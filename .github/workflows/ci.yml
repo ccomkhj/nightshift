@@ -39,3 +39,18 @@ jobs:
             echo "== $cli"; docker run --rm --user node -e HOME=/home/node nightshift-default $cli --version
           done
       - run: NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_IMAGE=nightshift-default python -m unittest tests.test_e2e -v
+  demo-k8s:
+    # the same shift as a pod with its own volume, on a real (kind) cluster
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: nightshift
+      - run: pip install .
+      - run: NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=kind-nightshift python -m unittest tests.test_e2e -v
+      - if: failure()
+        run: kubectl --context kind-nightshift -n nightshift-e2e get pvc,jobs,pods -o wide; kubectl --context kind-nightshift -n nightshift-e2e describe pods
