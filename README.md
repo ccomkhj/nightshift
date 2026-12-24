@@ -9,7 +9,9 @@ cluster, until the commands you chose pass or the time is up.
 
 **[How to use](docs/how-to-use.md)** · [How it works](docs/how-it-works.md) · [Kubernetes](docs/kubernetes.md) · [Commands](docs/reference.md) · [Security](docs/security.md) · [FAQ](docs/faq.md)
 
-![How a shift works: the agent empties the tests, nightshift restores them, the check fails, the reviewer objects, and session 3 finishes](docs/how-it-works.gif)
+[![How a shift works: the agent empties the tests, nightshift restores them, the check fails, the reviewer objects, and session 3 finishes](docs/how-it-works.gif)](https://github.com/user-attachments/assets/3b0fde58-2b38-4493-a0c9-3ddb2693161c)
+
+**[▶ Watch with sound (1:28)](https://github.com/user-attachments/assets/3b0fde58-2b38-4493-a0c9-3ddb2693161c)**
 
 <sub>A toy project with a script standing in for the AI; the nightshift output is real.</sub>
 
@@ -50,7 +52,9 @@ nightshift pull                                   # the changes, as a branch
 
 ## Dashboard
 
-![The dashboard: a shift's definition of done, its sessions, checks, diff and report](docs/dashboard.gif)
+[![The dashboard: a shift's definition of done, its sessions, checks, diff and report](docs/dashboard.gif)](https://github.com/user-attachments/assets/59d8649e-3025-44d0-9de8-f676a795c2ec)
+
+**[▶ Watch with sound (0:49)](https://github.com/user-attachments/assets/59d8649e-3025-44d0-9de8-f676a795c2ec)**
 
 `nightshift ui` shows every shift, session, check and diff, and starts new ones. [More](docs/how-it-works.md#the-dashboard)
 
