@@ -59,7 +59,7 @@ nightshift is the missing piece: a small tool that turns *"a machine I can SSH i
 pipx install git+https://github.com/ccomkhj/nightshift     # or: uv tool install / pip install
 ```
 
-### Try it in one minute (no API key, no remote machine)
+### Try it in one minute (no login, no remote machine)
 
 ```bash
 nightshift demo      # a toy repo with 3 bugs, fixed by a scripted stand-in agent in local Docker
@@ -73,9 +73,8 @@ nightshift ui        # watch it at http://localhost:7777
 nightshift machine add gpu-box ubuntu@my-host            # add -i ~/.ssh/key.pem or -p 2222 if needed
 nightshift machine setup gpu-box                         # only if Docker is not installed there yet
 
-# 2. Give the agent credentials (once). Either an API key ...
-export ANTHROPIC_API_KEY=sk-ant-...
-#    ... or your Claude subscription:  claude setup-token  ->  export CLAUDE_CODE_OAUTH_TOKEN=...
+# 2. Use your Claude subscription (once; opens the browser). No API key.
+nightshift login
 
 # 3. From your repository, start a shift.
 cd my-repo
@@ -100,6 +99,8 @@ A single machine is as big as it is. On a cluster, each shift asks for what it n
 ```bash
 # Once: register a namespace of a cluster your kubectl can already reach.
 nightshift cluster add big --context my-cluster --create-namespace
+nightshift demo --on big                  # check the cluster in a minute: a scripted agent, no login
+nightshift demo --on big --agent claude   # the same with Claude on your subscription
 
 # Size the sandbox per shift. With a node autoscaler, the node appears for the shift and goes away after it.
 nightshift run "Make import of data/large.parquet at least 3x faster" \
@@ -109,8 +110,34 @@ nightshift run "Make import of data/large.parquet at least 3x faster" \
 nightshift resume --memory 256g
 ```
 
+No cluster at hand? The one in Docker Desktop, kind or minikube works too:
+`nightshift cluster add laptop --context docker-desktop --create-namespace`.
+
 Everything else (`status`, `logs`, `tell`, `stop`, `report`, `pull`, the dashboard) works the same.
 See [Kubernetes](#kubernetes) for how it works and what the cluster needs.
+
+#### Submit with kubectl
+
+`--manifest` starts nothing. It prints the shift as a manifest, for `kubectl`, a review or a pipeline:
+
+```bash
+# Once: put your credentials into the namespace.
+nightshift login
+kubectl --context my-cluster -n nightshift create secret generic nightshift-credentials --from-env-file=$HOME/.nightshift/env
+
+# A test run: Claude fixes a toy project.
+nightshift demo --on big --agent claude --manifest > test-run.yaml
+kubectl --context my-cluster create -f test-run.yaml
+kubectl --context my-cluster -n nightshift logs -f -l nightshift.role=shift
+
+# Any shift works the same way.
+nightshift run "Fix the failing tests" -d "make test" --on big --manifest | kubectl --context my-cluster create -f -
+```
+
+The manifest contains your repository but no credentials, and describes one shift: make a new one for each run.
+`nightshift ls`, `report`, `pull` and the rest find the shift as usual. The repository may have up to 1 MB
+compressed, the limit of a ConfigMap; for larger ones use `nightshift run` without `--manifest`. If a
+namespace is shared, give everyone a Secret of their own with `--secret NAME`.
 
 To get the report in Slack, configure it once:
 
@@ -161,6 +188,8 @@ A shift on a cluster is three objects in your namespace, and nothing else:
 | **Job** | Runs the loop in a pod with the CPU, memory and GPUs you asked for. |
 | **Secret** | The sandbox environment (the agent's credentials). |
 
+A shift submitted with `kubectl` has a ConfigMap with the upload instead, and shares the Secret you made.
+
 - **Sized per shift.** `--cpu`, `--memory`, `--gpus N`, `--storage`. Requests equal limits, so the pod
   is the last to be evicted. Defaults are 2 CPUs, 8Gi and 20Gi; set your own per cluster with
   `nightshift cluster add ... --cpu 8 --memory 32g`.
@@ -170,17 +199,35 @@ A shift on a cluster is three objects in your namespace, and nothing else:
 - **Costs nothing when done.** When the loop ends the pod ends, and the autoscaler can remove the
   node. Reading the report or pulling the branch later starts a tiny short-lived pod on the volume.
 - **Tells you why it waits.** While the cluster finds a node, `nightshift run` and `nightshift status`
-  show the scheduler's own message. A shift killed for memory says so, with the command to resume bigger.
+  show the scheduler's own message. If a quota or a policy of the cluster forbids the sandbox, `run` fails
+  at once with the cluster's reason.
+- **Survives running out of memory.** The agent is told that it hit the limit, so that it can use less.
+  If it keeps happening, the shift ends with a report that says so, and `nightshift resume --memory` continues
+  it in a bigger pod.
+- **Replaces credentials.** A token expired during the night? Run `nightshift login`, then
+  `nightshift resume -e CLAUDE_CODE_OAUTH_TOKEN`.
 - **No cluster access from the sandbox.** The pod gets no service account token.
 - **Your kubectl.** nightshift calls the `kubectl` you already use, so SSO and exec plugins work. The
   context is pinned at `cluster add`; nightshift never follows `kubectl config current-context`.
 
-What the cluster needs: a default StorageClass (or `--storage-class`), and permission for you to
-create Jobs, PersistentVolumeClaims, Secrets and Pods and to `exec` in the namespace.
-`nightshift machine check` verifies this. For node pools, use `--node-selector pool=agents` and
+What the cluster needs: Kubernetes 1.31 or newer, a default StorageClass (or `--storage-class`), and
+permission for you to manage Jobs, PersistentVolumeClaims, Secrets and Pods in the namespace.
+`nightshift machine check` verifies the permissions. For node pools, use `--node-selector pool=agents` and
 `--toleration dedicated=agents:NoSchedule` at `cluster add`. Anything else in the pod spec
 (a `runtimeClassName` such as gVisor, `imagePullSecrets`, a priority class) goes through
-`--pod-patch FILE.json`.
+`--pod-patch FILE.json`. Lists of objects such as volumes are added to what nightshift sets. This mounts a
+dataset that is already in the cluster:
+
+```json
+{"volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "datasets"}}],
+ "container": {"volumeMounts": [{"name": "data", "mountPath": "/data", "readOnly": true}]}}
+```
+
+**For a team,** an admin applies [`docs/kubernetes-namespace.yaml`](docs/kubernetes-namespace.yaml) once: a
+namespace, a Role with the least nightshift needs, and a NetworkPolicy that keeps sandboxes away from the
+cluster and your private network (if your network plugin enforces such policies). Then everyone runs `nightshift cluster add big --context my-cluster` and
+sees the same shifts. Members of the namespace can read each other's shifts and Secrets: give teams that
+must not a namespace of their own.
 
 The sandbox image is pulled from `ghcr.io/ccomkhj/nightshift-sandbox`. A cluster cannot build a
 `.nightshift/Dockerfile`: build and push that image yourself and pass `--image`.
@@ -226,6 +273,7 @@ nightshift machine setup NAME        install Docker on the machine
 nightshift machine ls | rm | default
 nightshift cluster add NAME          register a Kubernetes namespace (--context, -n, --cpu, --memory, ...)
 
+nightshift login                     use your Claude subscription (once)
 nightshift run [GOAL] [--json]       start a shift (see options below)
 nightshift ls                        list shifts on all machines
 nightshift status [ID] [-w]          definition of done, sessions, budget
@@ -233,14 +281,14 @@ nightshift logs [ID] [-f]            the shift log; --session N for one agent se
 nightshift tell "MESSAGE"            steer the agent; it reads this at its next session
 nightshift stop [ID]                 stop now, keep the work, write the report
 nightshift resume [ID] -b 2h         continue a finished or stopped shift with more budget
-                                     (on a cluster also: --cpu, --memory, --gpus, --storage)
+                                     (on a cluster also: --cpu, --memory, --gpus, --storage, -e NAME)
 nightshift report [ID] [--open]      download the HTML report
 nightshift pull [ID]                 fetch the result into your repo as branch nightshift/<id>
 nightshift shell [ID]                open a shell inside the running sandbox
 nightshift rm ID...                  delete a shift and its sandbox
 nightshift ui                        open the dashboard
 nightshift config slack ...          where to send reports
-nightshift demo                      a complete shift with a scripted agent, no API key
+nightshift demo                      a complete shift on a toy project (--agent claude for a real one)
 ```
 
 `ID` can be a prefix and defaults to the most recent shift.
@@ -280,14 +328,23 @@ nightshift status "$id" --json
 | `--pod-patch FILE` | | JSON merged into the pod spec; a `container` key is merged into the sandbox container (clusters). |
 | `--session-timeout` | `45m` | Longest a single agent session may run. |
 | `--no-repo` | | Start from an empty workspace. |
+| `--manifest` | | Start nothing; print a manifest for `kubectl create -f` (clusters). `--secret NAME` says where its credentials are. |
 | `--json` | | Print only the shift's record (`id`, `branch`, `upstream_sha`, ...) as JSON on stdout; progress goes to stderr. On failure stdout stays empty. Cannot be combined with `--follow`. |
 
 ### Credentials
 
-nightshift forwards the credentials of the agent you chose from your shell into the sandbox:
-`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` for Claude Code, `OPENAI_API_KEY` for Codex,
-`GEMINI_API_KEY` for Gemini. To avoid exporting them every time, put `KEY=VALUE` lines in
-`~/.nightshift/env`. Anything else the agent needs goes through `--env`.
+**Claude Code runs on your Claude subscription** (Pro, Max, Team or Enterprise). `nightshift login` runs
+`claude setup-token`, which opens the browser, and saves the resulting one-year token in `~/.nightshift/env`.
+
+- **Never billed by surprise.** An `ANTHROPIC_API_KEY` in your shell is ignored. Claude Code would prefer
+  it to the subscription, so nightshift passes it on only if you ask by name: `-e ANTHROPIC_API_KEY`.
+- **Usage limits are waited out.** When the subscription reaches its limit, the shift sleeps until the limit
+  resets and repeats the session. If that is after the end of the budget, it ends with a report instead.
+- **A refused token** ends the shift at once. Run `nightshift login`, then
+  `nightshift resume -e CLAUDE_CODE_OAUTH_TOKEN` (clusters).
+
+Codex uses `OPENAI_API_KEY` and Gemini `GEMINI_API_KEY` from your shell. `~/.nightshift/env` holds
+`KEY=VALUE` lines that go into every sandbox. Anything else the agent needs goes through `--env`.
 
 ### Customising the sandbox
 
@@ -336,15 +393,17 @@ exactly what the boundary is:
 - **Filesystem and processes:** the agent runs as a non-root user inside a Docker container. It
   sees its workspace and its run directory, not the host. It has sudo *inside the container*.
 - **Your secrets:** the sandbox receives a git bundle, not your credentials. No SSH keys, no
-  GitHub token, no cloud credentials, unless you pass them with `--env`. The agent's own API key
+  GitHub token, no cloud credentials, unless you pass them with `--env`. The agent's own login
   is in the sandbox by necessity.
 - **Your repository:** the agent cannot push anywhere. Its work stays on a branch in the sandbox
   until *you* run `nightshift pull`, review the diff and merge.
 - **Network:** the sandbox has outbound network access by default, because the agent must reach
   its API and usually a package index. Restrict it with `--docker-arg=--network=...` if you need to.
 - **On a cluster:** the pod has no service account token, so the agent cannot talk to the
-  Kubernetes API. Credentials live in a Secret in your namespace. Add a NetworkPolicy or a sandboxed
-  runtime (`--pod-patch` with `runtimeClassName`) as your cluster allows.
+  Kubernetes API. Credentials live in a Secret in your namespace until `nightshift rm`. The namespace may
+  enforce the `baseline` Pod Security Standard, not `restricted`. Add the NetworkPolicy from
+  [`docs/kubernetes-namespace.yaml`](docs/kubernetes-namespace.yaml) and a sandboxed runtime (`--pod-patch`
+  with `runtimeClassName`) as your cluster allows.
 - **Not a hardened jail:** this is container isolation. It protects against mistakes, not against a
   determined attacker with a container escape. Do not point an agent at untrusted repositories
   on a machine that holds things you cannot afford to lose.
@@ -362,9 +421,9 @@ Those are for working *with* several agents interactively on your own computer. 
 the hours when you are *not* there: one goal, verified completion, a report.
 
 **What does a night cost?**
-nightshift itself is free. The agent uses your API key or subscription. Use `--max-cost`,
-`--max-sessions` and `--budget` as hard limits. With a subscription, hitting a usage limit makes
-sessions fail fast; nightshift backs off and retries instead of burning the night.
+nightshift itself is free. Claude works within your subscription. Use `--max-cost`,
+`--max-sessions` and `--budget` as hard limits. When the
+subscription reaches a usage limit, the shift waits for the reset and continues.
 
 **What if the machine reboots or the container crashes?**
 If the sandbox process crashes, Docker restarts it and the shift continues from its last
@@ -390,9 +449,10 @@ Use WSL. The remote machine must run Linux.
 ## Status and roadmap
 
 nightshift is new. The shift loop, the backends (SSH, local Docker, Kubernetes), the dashboard,
-reports and Slack delivery are covered by tests, including a complete shift in Docker and one on a
-kind cluster in CI. The Kubernetes backend has not yet been run on a managed cluster (EKS, GKE)
-with autoscaling and spot nodes. The Claude Code
+reports and Slack delivery are covered by tests, including a complete shift in Docker. On real clusters
+(Docker Desktop, and kind with several Kubernetes versions in CI) the tests also evict the pod, exhaust its
+memory and run with the permissions of a team member. The Kubernetes backend has not yet been run on a
+managed cluster (EKS, GKE) with autoscaling and spot nodes. The Claude Code
 adapter has been run for real; the Codex and Gemini adapters follow their documented
 non-interactive modes and need more field testing. Reports of what breaks are very welcome.
 

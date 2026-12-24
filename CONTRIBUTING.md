@@ -7,9 +7,14 @@ Thanks for helping. The project aims to stay small, dependency-free and easy to 
 ```bash
 python -m unittest discover -s tests                 # fast tests, no Docker or cluster needed
 NIGHTSHIFT_E2E=1 python -m unittest tests.test_e2e   # a complete shift in Docker
-NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=kind-kind python -m unittest tests.test_e2e   # ... as a pod in that cluster
+NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=docker-desktop python -m unittest tests.test_e2e   # ... on that cluster
 python -m nightshift demo && python -m nightshift ui # try your change by hand
 ```
+
+The cluster tests work with any local cluster (Docker Desktop, kind, minikube). They use the namespaces
+`nightshift-e2e` and `nightshift-e2e-team` and delete them. Run them after every change to `kube.py`: the
+fast tests check nightshift's logic, but only a cluster checks the manifests. CI runs them on several
+Kubernetes versions, because clusters differ in what they accept.
 
 Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your real configuration.
 
@@ -20,10 +25,12 @@ Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your 
 | `nightshift/sandbox/runner.py` | The shift loop. Runs inside the sandbox, standard library only, Python 3.8+. |
 | `nightshift/sandbox/Dockerfile` | The default sandbox image. |
 | `nightshift/core.py` | The `Machine` contract, its SSH/Docker backend, launching, listing, pull. |
+| `nightshift/login.py` | `nightshift login`: a token for the Claude subscription, through `claude setup-token`. |
 | `nightshift/kube.py` | The Kubernetes backend: a shift is a PVC, a Secret and a Job, driven through `kubectl`. |
 | `tests/fake_kubectl.py` | A stand-in for `kubectl` whose pods are local processes, so the fast tests run whole shifts through `kube.py`. |
 | `nightshift/cli.py` | The command line. |
 | `nightshift/server.py`, `nightshift/ui/index.html` | The dashboard: a small JSON API and one HTML file. |
+| `docs/kubernetes-namespace.yaml` | Namespace, Role and NetworkPolicy for a team. Its verbs must cover `PERMISSIONS` in `kube.py`; a test compares them. |
 | `nightshift/demo/` | The toy project and scripted agent behind `nightshift demo`. |
 
 ## Ground rules

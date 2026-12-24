@@ -1,12 +1,15 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from nightshift import core, server
 from nightshift.cli import build_parser
+
+REPO = Path(__file__).resolve().parent.parent
 
 
 class CoreCase(unittest.TestCase):
@@ -40,16 +43,48 @@ class CoreCase(unittest.TestCase):
     def test_missing_credentials_are_explained(self):
         with self.assertRaises(core.NightshiftError) as ctx:
             core.collect_env("claude", [], core.load_config())
-        self.assertIn("ANTHROPIC_API_KEY", str(ctx.exception))
+        self.assertIn("nightshift login", str(ctx.exception))
+
+    def test_claude_uses_the_subscription_unless_a_key_is_asked_for_by_name(self):
+        os.environ["ANTHROPIC_API_KEY"] = "sk-exported"
+        cfg = core.load_config()
+        with self.assertRaises(core.NightshiftError):              # an exported key is not a wish to be billed
+            core.collect_env("claude", [], cfg)
+        core.save_env_value(core.CLAUDE_TOKEN, "sk-ant-oat01-saved")
+        env = core.collect_env("claude", [], cfg)
+        self.assertEqual(env, {core.CLAUDE_TOKEN: "sk-ant-oat01-saved"})
+        self.assertIn("subscription", core.claude_login(env))
+        env = core.collect_env("claude", ["ANTHROPIC_API_KEY"], cfg)
+        self.assertEqual((env["ANTHROPIC_API_KEY"], env[core.CLAUDE_TOKEN]), ("sk-exported", ""))
+        self.assertIn("billed per use", core.claude_login(env))
+
+    def test_login_picks_the_token_out_of_the_terminal_and_saves_it(self):
+        token = "sk-ant-oat01-" + "Ab3_-" * 19
+        fake = Path(self.tmp.name) / "bin" / "claude"
+        fake.parent.mkdir()
+        fake.write_text("#!/bin/sh\n[ -t 0 ] && [ \"$1\" = setup-token ] || exit 1\n"
+                        "printf 'Your token:\\r\\n\\033[33m%s\\033[39m\\r\\n'\n" % token)
+        fake.chmod(0o755)
+        (core.home() / "env").write_text("# mine\nOTHER=1\nCLAUDE_CODE_OAUTH_TOKEN=old\n")
+        env = dict(os.environ, PATH=str(fake.parent) + os.pathsep + os.environ["PATH"], PYTHONPATH=str(REPO))
+        run = lambda *args, **kw: subprocess.run([sys.executable, "-m", "nightshift", "login"] + list(args), env=env,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+        proc = run(stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        path = core.home() / "env"
+        self.assertEqual(path.read_text(), "# mine\nOTHER=1\nCLAUDE_CODE_OAUTH_TOKEN=%s\n" % token)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(run("--token-stdin", input=b"sk-ant-api03-an-api-key\n").returncode, 1)
+        self.assertEqual(run("--token-stdin", input=token.encode() + b"\n").returncode, 0)
 
     def test_env_collection(self):
-        os.environ["ANTHROPIC_API_KEY"] = "sk-test"
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "sk-test"
         os.environ["MY_FLAG"] = "1"
         (core.home() / "env").write_text("# saved\nSAVED=yes\n")
         cfg = core.load_config()
         cfg["slack"] = {"webhook": "https://hooks.example/abc"}
         env = core.collect_env("claude", ["MY_FLAG", "OTHER=2"], cfg)
-        self.assertEqual(env["ANTHROPIC_API_KEY"], "sk-test")
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "sk-test")
         self.assertEqual((env["MY_FLAG"], env["OTHER"], env["SAVED"]), ("1", "2", "yes"))
         self.assertEqual(env["NIGHTSHIFT_SLACK_WEBHOOK"], "https://hooks.example/abc")
         with self.assertRaises(core.NightshiftError):

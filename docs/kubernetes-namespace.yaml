@@ -1,0 +1,81 @@
+# A namespace for nightshift with the least its users need. Nothing else is installed in the cluster.
+#
+# An admin edits the subjects at the end and applies it once:
+#     kubectl apply -f docs/kubernetes-namespace.yaml
+# Every member of the group then registers it:
+#     nightshift cluster add big --context my-cluster --namespace nightshift
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nightshift
+  labels:
+    # The sandbox starts as root, hands the workspace to a normal user and gives the agent sudo inside
+    # the container. "baseline" allows that and still forbids privileged pods and host access.
+    # "restricted" does not work.
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nightshift-user
+  namespace: nightshift
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims, secrets, configmaps]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [get, create]
+  - apiGroups: [""]          # optional: lets nightshift say why the cluster refuses a pod
+    resources: [events]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nightshift-users
+  namespace: nightshift
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nightshift-user
+subjects:
+  - kind: Group              # change this to your team's group or users
+    name: nightshift-users
+    apiGroup: rbac.authorization.k8s.io
+---
+# Sandboxes accept no connections, and reach the internet but not the cluster or your private network.
+# It takes effect only if the cluster's network plugin enforces NetworkPolicy, and plugins usually let a
+# pod reach its own node (on a single-node cluster that includes the API server). Remove or extend it if
+# agents need internal services.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nightshift-sandboxes
+  namespace: nightshift
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nightshift
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
+        - ipBlock:
+            cidr: "::/0"
+            except: ["fc00::/7", "fe80::/10"]

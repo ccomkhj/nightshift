@@ -25,4 +25,8 @@ nightshift = "nightshift.cli:main"
 packages = ["nightshift"]
 
 [tool.setuptools.package-data]
-nightshift = ["sandbox/*", "ui/*", "demo/**/*", "demo/*"]
+nightshift = ["sandbox/*", "ui/*", "demo/**/*", "demo/*", "demo/.gitignore"]
+
+# uv caches builds of a local checkout; without this it only notices changes to this file
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "nightshift/**/*" }]

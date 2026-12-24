@@ -43,12 +43,12 @@ def status_text(status, width=0):
 
 
 def ok(msg):
-    print("  %s %s" % (green("✓"), msg))
+    print("  %s %s" % (green("✓"), msg), flush=True)
 
 
 def say(msg):
     if msg.startswith("  "):
-        print("    " + dim(msg.strip()))
+        print("    " + dim(msg.strip()), flush=True)
     else:
         ok(msg)
 
@@ -191,6 +191,27 @@ def read_pod_patch(path):
         raise NightshiftError("--pod-patch %s: %s" % (path, exc))
 
 
+def print_manifest(machine, text, secret):
+    """The manifest to stdout, what to do with it to the terminal."""
+    sys.__stdout__.write(text)
+    sys.__stdout__.flush()
+    kubectl = " ".join(machine.argv([]))
+    print("\n  Once, put your credentials into the namespace (after `nightshift login`):\n    " + bold(
+        "%s create secret generic %s --from-env-file=%s" % (kubectl, secret, core.home() / "env")))
+    print("  Submit the manifest:\n    " + bold("%s create -f FILE" % kubectl) + dim("     (or pipe it:  ... | %s create -f -)" % kubectl))
+    print("  Watch it:\n    " + bold("nightshift ls") + dim("   or   ") + bold("%s get jobs,pods" % kubectl) + "\n")
+
+
+def cmd_login(args):
+    from . import login
+    path = login.login(sys.stdin.read() if args.token_stdin else None)
+    print()
+    ok("Shifts now use your Claude subscription (token saved in %s)" % path)
+    if os.environ.get(core.CLAUDE_TOKEN):
+        print(yellow("  ! %s is also set in your shell and takes precedence. Unset it." % core.CLAUDE_TOKEN))
+    print("\n  Try it:  " + bold("nightshift demo --agent claude") + dim("   (add --on CLUSTER)") + "\n")
+
+
 def cmd_run(args):
     if args.json and args.follow:
         raise NightshiftError("--json and --follow cannot be combined: follow the log with `nightshift logs -f ID`.")
@@ -200,7 +221,9 @@ def cmd_run(args):
     if not goal:
         raise NightshiftError('Give the agent a goal:  nightshift run --goal "Make the test suite pass" --done-when "pytest -q"')
     machine = core.get_machine(args.on)
-    with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+    if args.manifest and (args.json or args.follow):
+        raise NightshiftError("--manifest starts nothing: it cannot be combined with --json or --follow.")
+    with contextlib.redirect_stdout(sys.stderr if args.json or args.manifest else sys.stdout):
         print(bold("\n  nightshift") + dim("  starting a shift on %s\n" % machine.name))
         record = core.launch(
             machine, goal, checks=args.done_when, criteria=args.criteria, budget=args.budget,
@@ -208,7 +231,9 @@ def cmd_run(args):
             model=args.model, image=args.image, setup=args.setup, protect=args.protect, env=args.env,
             docker_args=args.docker_arg, gpus=args.gpus, cpu=args.cpu, memory=args.memory, storage=args.storage,
             pod_patch=read_pod_patch(args.pod_patch), repo_dir=args.repo, no_repo=args.no_repo,
-            iteration_timeout=args.session_timeout, say=say)
+            iteration_timeout=args.session_timeout, manifest_secret=args.secret if args.manifest else None, say=say)
+        if args.manifest:
+            return print_manifest(machine, record, args.secret)
         ok("Shift started: %s" % bold(record["id"]))
     if args.json:
         print(json.dumps(record, indent=1))
@@ -227,7 +252,7 @@ def cmd_run(args):
     print()
     print(dim("  The shift runs on %s by itself. You can close your laptop.\n" % machine.name))
     if args.follow:
-        return machine.follow_logs(record["id"])
+        return follow(machine, record["id"])
 
 
 # ----------------------------------------------------------------------------
@@ -302,10 +327,18 @@ def cmd_status(args):
         time.sleep(5)
 
 
+def follow(machine, rid):
+    rc = machine.follow_logs(rid)
+    if rc == 0:
+        st = machine.get_state(rid)
+        print("\n  %s  %s  %s" % (bold(rid), status_text(st["status"]), dim(st.get("reason") or "")))
+    return rc
+
+
 def cmd_logs(args):
     machine, rid = core.find_run(args.id)
     if args.follow:
-        return machine.follow_logs(rid)
+        return follow(machine, rid)
     rel = "run.log" if args.session is None else "iterations/%03d/agent.log" % args.session
     sys.stdout.write(machine.read_file(rid, rel, tail_bytes=args.bytes) or "(nothing logged yet)\n")
 
@@ -340,6 +373,10 @@ def cmd_pull(args):
 
 def cmd_stop(args):
     machine, rid = core.find_run(args.id)
+    status = machine.get_state(rid)["status"]
+    if status in core.TERMINAL:
+        print("%s has already ended: %s" % (rid, status_text(status)))
+        return
     print("Stopping %s (the agent is interrupted and a report is written) ..." % rid)
     machine.stop(rid)
     print("Stopped. Work so far is kept:  nightshift pull %s   |   continue later:  nightshift resume %s" % (rid, rid))
@@ -348,14 +385,18 @@ def cmd_stop(args):
 def cmd_tell(args):
     machine, rid = core.find_run(args.id)
     machine.tell(rid, args.message)
-    print("Delivered. The agent reads it at the start of its next session.")
+    if machine.get_state(rid)["status"] in core.TERMINAL:
+        print("Saved, but this shift has ended. The agent reads it if you continue:  nightshift resume %s" % rid)
+    else:
+        print("Delivered. The agent reads it at the start of its next session.")
 
 
 def cmd_resume(args):
     machine, rid = core.find_run(args.id)
     if args.message:
         machine.tell(rid, args.message)
-    opts = {k: v for k, v in (("cpu", args.cpu), ("memory", args.memory), ("gpus", args.gpus), ("storage", args.storage)) if v}
+    opts = {k: v for k, v in (("cpu", args.cpu), ("memory", args.memory), ("gpus", args.gpus), ("storage", args.storage),
+                              ("env", core.read_env_flags(args.env, core.env_file_values()))) if v}
     machine.resume(rid, args.budget, opts)
     print("Shift %s resumed with %s more. Follow it:  nightshift logs -f %s" % (rid, fmt_dur(core.parse_duration(args.budget)), rid))
 
@@ -407,21 +448,31 @@ def cmd_config(args):
 
 
 def cmd_demo(args):
-    """A full shift with a scripted stand-in agent: no API key needed."""
+    """A full shift on a toy project, by a scripted stand-in agent (needs no login) or by a real one."""
+    scripted = args.agent == "scripted"
     src = core.PKG / "demo"
     work = Path(tempfile.mkdtemp(prefix="nightshift-demo-"))
-    shutil.copytree(str(src), str(work / "textkit"))
+    # a real agent must not find the script that knows the answers
+    shutil.copytree(str(src), str(work / "textkit"), ignore=None if scripted else shutil.ignore_patterns("tools"))
     repo = work / "textkit"
     for cmd in (["init", "-q"], ["add", "-A"],
                 ["-c", "user.name=demo", "-c", "user.email=demo@example.com", "commit", "-q", "-m", "textkit: initial (with bugs)"]):
         subprocess.run(["git", "-C", str(repo)] + cmd, check=True)
     machine = core.get_machine(args.on or "local")
-    print(bold("\n  nightshift demo") + dim("  a toy project with 3 bugs, fixed by a scripted stand-in agent (no API key)\n"))
-    record = core.launch(
-        machine, "Make the textkit test suite pass without changing the tests.",
-        checks=["python3 -m unittest discover -s tests -q"], budget="10m", agent_cmd="python3 tools/fake_agent.py",
-        image=args.image, protect=["tests"], repo_dir=str(repo), say=say)
-    ok("Shift started: %s" % bold(record["id"]))
+    with contextlib.redirect_stdout(sys.stderr if args.manifest else sys.stdout):
+        print(bold("\n  nightshift demo") + dim("  a toy project with 3 bugs, fixed by %s\n" % (
+            "a scripted stand-in agent (no login needed)" if scripted else args.agent)))
+        record = core.launch(
+            machine, "Make the textkit test suite pass without changing the tests.",
+            checks=["python3 -m unittest discover -s tests -q"], budget="10m" if scripted else "30m",
+            agent="claude" if scripted else args.agent, agent_cmd="python3 tools/fake_agent.py" if scripted else None,
+            image=args.image or ("python:3.12" if scripted else None), protect=["tests"], repo_dir=str(repo),
+            cpu="1", memory="1g" if scripted else "2g",  # fits a laptop's cluster too
+            manifest_secret=args.secret if args.manifest else None, say=say)
+        if args.manifest:
+            print_manifest(machine, record, args.secret)
+            return print(dim("  Demo repository: %s\n" % repo))
+        ok("Shift started: %s" % bold(record["id"]))
     print("\n  Open the dashboard:  " + bold("nightshift ui") + "\n  Or follow along:     " + bold("nightshift logs -f") + "\n")
     print(dim("  Demo repository: %s\n" % repo))
 
@@ -434,6 +485,7 @@ def build_parser():
     p = argparse.ArgumentParser(prog="nightshift", description="Give a coding agent a goal before bed. Wake up to a report.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""\
 quick start:
+  nightshift login                                       use your Claude subscription
   nightshift machine add mybox ubuntu@my-ec2-host        register a machine you can SSH into
   nightshift cluster add big --context my-cluster        ... or a Kubernetes cluster: any size, per shift
   nightshift run --goal "Make CI green" --done-when "make test" --budget 8h
@@ -482,6 +534,16 @@ quick start:
     a.add_argument("--default", action="store_true", help="make this the default machine")
     k.set_defaults(func=cmd_cluster)
 
+    s = sub.add_parser("login", help="use your Claude subscription for shifts (once)")
+    s.add_argument("--token-stdin", action="store_true", help="read a token made with `claude setup-token` from stdin")
+    s.set_defaults(func=cmd_login)
+
+    def manifest_options(sp):
+        sp.add_argument("--manifest", action="store_true",
+                        help="start nothing: print a manifest of the shift for `kubectl create -f` (clusters)")
+        sp.add_argument("--secret", default="nightshift-credentials", metavar="NAME",
+                        help="with --manifest: the Secret of the namespace that holds the credentials (default nightshift-credentials)")
+
     r = sub.add_parser("run", help="start a shift: an agent works toward a goal in a sandbox")
     r.add_argument("goal_words", nargs="*", metavar="GOAL", help="the goal (or use --goal / --goal-file)")
     r.add_argument("-g", "--goal")
@@ -513,6 +575,7 @@ quick start:
     r.add_argument("--no-repo", action="store_true", help="start from an empty workspace")
     r.add_argument("--follow", action="store_true", help="follow the log after starting")
     r.add_argument("--json", action="store_true", help="print only the shift's record as JSON (progress goes to stderr)")
+    manifest_options(r)
     r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("ls", help="list shifts on all machines")
@@ -550,6 +613,8 @@ quick start:
     s.add_argument("--memory", metavar="SIZE", help="continue with this much memory, e.g. after running out (clusters)")
     s.add_argument("--gpus", metavar="N", help="continue with this many GPUs (clusters)")
     s.add_argument("--storage", metavar="SIZE", help="grow the workspace volume (clusters)")
+    s.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
+                   help="replace a variable of the sandbox, e.g. expired credentials (clusters)")
     s = sub.add_parser("rm", help="delete shifts and their sandboxes")
     s.add_argument("ids", nargs="+")
     s.set_defaults(func=cmd_rm)
@@ -572,9 +637,12 @@ quick start:
     cs.add_parser("show", help="print the configuration")
     s.set_defaults(func=cmd_config)
 
-    s = sub.add_parser("demo", help="try a complete shift in 1 minute, no API key needed")
-    s.add_argument("--on", metavar="MACHINE", help="default: local")
-    s.add_argument("--image", default="python:3.12", help="image with python3 and git (default python:3.12)")
+    s = sub.add_parser("demo", help="try a complete shift in a minute, no login needed")
+    s.add_argument("--on", metavar="MACHINE", help="machine or cluster to try (default: local)")
+    s.add_argument("--agent", default="scripted", choices=["scripted", "claude", "codex", "gemini"],
+                   help="who fixes the bugs: a script (default, no login needed) or a real agent")
+    s.add_argument("--image", help="image with python3, git and the agent")
+    manifest_options(s)
     s.set_defaults(func=cmd_demo)
     return p
 

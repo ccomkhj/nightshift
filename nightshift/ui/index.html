@@ -136,6 +136,7 @@ input:focus,textarea:focus,select:focus{outline:2px solid var(--accent);outline-
     <div><label>CPUs <small>optional</small></label><input name="cpu" placeholder="16"></div>
     <div><label>Memory <small>optional</small></label><input name="memory" placeholder="64g"></div>
     <div><label>GPUs <small>optional</small></label><input name="gpus" placeholder="1"></div>
+    <div><label>Disk <small>clusters</small></label><input name="storage" placeholder="200g"></div>
   </div>
   <label>Repository on this computer <small>empty = start from an empty workspace</small></label>
   <input name="repo" class="mono" placeholder="/path/to/your/repo">
@@ -353,7 +354,7 @@ $('#newForm').addEventListener('submit', async ev => {
   $('#newGo').disabled = true; $('#jobErr').textContent = ''; $('#jobLog').innerHTML = '<span class="spin"></span> Contacting the machine ...';
   try{
     const {job} = await api('/api/runs', {goal: f.goal.value, checks: lines(f.checks.value), criteria: lines(f.criteria.value), machine: f.machine.value,
-      agent: f.agent.value, budget: f.budget.value, cpu: f.cpu.value.trim(), memory: f.memory.value.trim(), gpus: f.gpus.value.trim(), repo: f.repo.value.trim(), protect: f.protect.value.split(/\s+/).filter(Boolean)});
+      agent: f.agent.value, budget: f.budget.value, cpu: f.cpu.value.trim(), memory: f.memory.value.trim(), gpus: f.gpus.value.trim(), storage: f.storage.value.trim(), repo: f.repo.value.trim(), protect: f.protect.value.split(/\s+/).filter(Boolean)});
     for(;;){
       await new Promise(r => setTimeout(r, 800));
       const j = await api('/api/jobs/' + job);

@@ -169,6 +169,92 @@ class LoopCase(unittest.TestCase):
         self.assertEqual(st["status"], "succeeded")
         self.assertEqual(st["iterations"][0]["status"], "interrupted")
 
+    def test_running_out_of_memory_is_named_and_reaches_the_agent(self):
+        counter = self.root / "oom"
+        counter.write_text("0")
+        old = runner.oom_kills
+        runner.oom_kills = lambda: int(counter.read_text())
+        try:
+            cmd = self.agent("""
+                (pathlib.Path(__file__).parent / 'oom').write_text(str(n))
+                os.kill(os.getpid(), 9)
+            """)
+            st = self.shift(cmd, checks=[{"name": "c", "cmd": "false"}], max_agent_failures=2, retry_backoff=600)
+        finally:
+            runner.oom_kills = old
+        self.assertEqual(st["status"], "failed")                   # and without the backoff: waiting does not help
+        self.assertIn("ran out of memory", st["reason"])
+        self.assertIn("out of memory", (self.root / "iterations" / "002" / "agent.prompt.md").read_text())
+
+    def test_a_sandbox_that_keeps_getting_killed_ends_with_a_report(self):
+        cmd = self.agent("os.kill(os.getppid(), 9)")               # what the kernel does to the whole container
+        spec = {"id": "t1", "goal": "Do the thing", "checks": [{"name": "c", "cmd": "false"}], "criteria": [],
+                "budget_seconds": 120, "agent": {"kind": "custom", "cmd": cmd}, "no_summary": True}
+        (self.root / "spec.json").write_text(json.dumps(spec))
+        env = dict(os.environ, NIGHTSHIFT_ROOT=str(self.root), NIGHTSHIFT_WORKSPACE=str(self.ws), NIGHTSHIFT_KEEP_ROOT="1")
+        codes = [subprocess.run([sys.executable, str(REPO / "nightshift" / "sandbox" / "runner.py")], env=env,
+                                stdout=subprocess.DEVNULL).returncode for _ in range(runner.MAX_CRASHES + 1)]
+        self.assertEqual(codes, [-9] * runner.MAX_CRASHES + [0])
+        st = json.loads((self.root / "state.json").read_text())
+        self.assertEqual((st["status"], st["iteration"]), ("failed", runner.MAX_CRASHES))
+        self.assertIn("killed 3 times in a row", st["reason"])
+        self.assertTrue((self.root / "report.html").exists())
+        self.assertIn("cut off", (self.root / "iterations" / "002" / "agent.prompt.md").read_text())
+
+    def claude(self, body):
+        """Put a `claude` on the PATH that speaks stream-json; `body` decides what it says."""
+        path = self.home / "bin" / "claude"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("#!%s\nimport json, os, pathlib, sys, time\nsys.stdin.read()\n"
+                        "def say(**ev): print(json.dumps(ev), flush=True)\n"
+                        "def refuse(error, text):\n"
+                        "    say(type='assistant', error=error, message={'content': [{'type': 'text', 'text': text}]})\n"
+                        "    say(type='result', subtype='success', is_error=True, result=text); sys.exit(1)\n%s"
+                        % (sys.executable, textwrap.dedent(body)))
+        path.chmod(0o755)
+        old = dict(os.environ)
+        os.environ["PATH"] = str(path.parent) + os.pathsep + os.environ["PATH"]
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        return {"kind": "claude"}
+
+    def test_a_used_up_subscription_limit_is_waited_out(self):
+        agent = self.claude("""
+            seen = pathlib.Path(%r)
+            if not seen.exists():
+                seen.write_text('x')
+                say(type='rate_limit_event', rate_limit_info={'status': 'rejected', 'resetsAt': int(time.time()) - 59})
+                refuse('rate_limit', "You've hit your session limit")
+            say(type='rate_limit_event', rate_limit_info={'status': 'allowed', 'resetsAt': int(time.time()) + 9999})
+            pathlib.Path('done').write_text('1')
+            say(type='result', subtype='success', is_error=False, total_cost_usd=0.1)
+        """ % str(self.root / "seen"))
+        st = self.shift("", agent=agent, checks=[{"name": "c", "cmd": "test -f done"}], max_iterations=1)
+        self.assertEqual((st["status"], st["iteration"], st["agent_failures"]), ("succeeded", 1, 0))  # the wait cost no session
+        self.assertTrue(any("Usage limit reached" in e["text"] for e in st["events"]))
+
+    def test_a_limit_that_outlasts_the_budget_ends_the_shift_now(self):
+        agent = self.claude("""
+            say(type='rate_limit_event', rate_limit_info={'status': 'rejected', 'resetsAt': int(time.time()) + 9999})
+            refuse('rate_limit', "You've hit your weekly limit")
+        """)
+        st = self.shift("", agent=agent, checks=[{"name": "c", "cmd": "false"}])
+        self.assertEqual(st["status"], "out_of_budget")
+        self.assertIn("resets at", st["reason"])
+
+    def test_a_refused_login_fails_at_once_and_says_what_to_do(self):
+        agent = self.claude("refuse('authentication_failed', 'OAuth access token is invalid.')")
+        st = self.shift("", agent=agent, checks=[{"name": "c", "cmd": "false"}], retry_backoff=600)
+        self.assertEqual((st["status"], st["iteration"]), ("failed", 1))
+        self.assertIn("nightshift login", st["reason"])
+
+    def test_the_subscription_wins_over_an_api_key(self):
+        agent = self.claude("pathlib.Path('env').write_text(json.dumps([k for k in os.environ if k.startswith(('ANTHROPIC', 'CLAUDE'))]))")
+        os.environ.update(CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-x", ANTHROPIC_API_KEY="sk-billed", CLAUDE_CODE_USE_BEDROCK="1")
+        self.shift("", agent=agent, checks=[{"name": "c", "cmd": "test -f env"}])
+        seen = json.loads((self.ws / "env").read_text())
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", seen)
+        self.assertFalse({"ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK"} & set(seen))
+
     def test_blocked_stops_the_shift(self):
         cmd = self.agent("pathlib.Path('w').write_text('x'); (pathlib.Path(os.environ['NIGHTSHIFT_NOTES']).parent / 'BLOCKED.md').write_text('Need the staging DB password')")
         st = self.shift(cmd, checks=[{"name": "c", "cmd": "false"}])

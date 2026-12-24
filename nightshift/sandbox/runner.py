@@ -39,6 +39,8 @@ WS = Path(os.environ.get("NIGHTSHIFT_WORKSPACE", "/workspace"))
 
 TERMINAL = ("succeeded", "out_of_budget", "stalled", "blocked", "stopped", "failed")
 SECRET_ENV = ("NIGHTSHIFT_SLACK_WEBHOOK", "NIGHTSHIFT_SLACK_BOT_TOKEN", "NIGHTSHIFT_WEBHOOK")
+MAX_CRASHES = 3  # the sandbox was killed this often without finishing a session in between
+LOGIN_ERRORS = ("authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error")
 GOAL_CRITERION = "The goal, as stated, is fully achieved and you verified it yourself (not just claimed in notes)."
 
 
@@ -91,6 +93,24 @@ def first_line(text, limit=200):
         line = line.strip().lstrip("#").strip()
         if line:
             return line[:limit]
+    return ""
+
+
+def oom_kills():
+    """How many processes of this sandbox the kernel has killed for lack of memory (cgroup v2, then v1)."""
+    for path in ("/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory/memory.oom_control"):
+        m = re.search(r"^oom_kill (\d+)", read_text(path), re.M)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def memory_limit():
+    """The memory limit of the sandbox as text, or '' if there is none."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        text = read_text(path).strip()
+        if text.isdigit() and int(text) < 1 << 60:
+            return " (limit %.3g GB)" % (int(text) / 2 ** 30)
     return ""
 
 
@@ -195,6 +215,8 @@ class ClaudeStream:
         self.cost = None
         self.last_text = ""
         self.is_error = False
+        self.error = None       # why the session ended early: "authentication_failed", "rate_limit", ...
+        self.resets_at = None   # when a used-up limit of the subscription resets
 
     def feed(self, line):
         line = line.rstrip("\n")
@@ -206,7 +228,11 @@ class ClaudeStream:
             return line + "\n"
         kind = ev.get("type")
         out = []
-        if kind == "assistant":
+        if kind == "rate_limit_event":
+            info = ev.get("rate_limit_info") or {}
+            self.resets_at = info.get("resetsAt") if info.get("status") == "rejected" else None
+        elif kind == "assistant":
+            self.error = ev.get("error")
             for part in (ev.get("message") or {}).get("content") or []:
                 if part.get("type") == "text" and part.get("text", "").strip():
                     self.last_text = part["text"].strip()
@@ -324,6 +350,10 @@ Do not modify the workspace ({ws}). Your notes are at {notes}.
 # the runner
 # ----------------------------------------------------------------------------
 
+class SandboxKilled(Exception):
+    pass
+
+
 class Runner:
     def __init__(self):
         self.spec = json.loads((ROOT / "spec.json").read_text())
@@ -331,6 +361,7 @@ class Runner:
         self.proc = None
         self.stop_requested = False
         self.interrupted = False
+        self.restarted = False
         self.session_start = now()
         self.notes = ROOT / "notes.md"
         self.blocked = ROOT / "BLOCKED.md"
@@ -345,6 +376,7 @@ class Runner:
             try:
                 st = json.loads(self.state_path.read_text())
                 st["_prior_spent"] = st.get("spent_seconds", 0)
+                self.restarted = True
                 return st
             except ValueError:
                 pass
@@ -421,6 +453,8 @@ class Runner:
         with self.lock:
             with open(self.log_path, "a", encoding="utf-8") as fh:
                 fh.write(text)
+        sys.stdout.write(text)  # `docker logs` and `kubectl logs` show the whole shift too
+        sys.stdout.flush()
 
     # ---- process helpers ---------------------------------------------------
 
@@ -429,6 +463,12 @@ class Runner:
         env.setdefault("IS_SANDBOX", "1")
         env.setdefault("CI", "1")
         env.setdefault("GEMINI_CLI_TRUST_WORKSPACE", "true")  # else Gemini CLI refuses to run headless
+        if env.get("CLAUDE_CODE_OAUTH_TOKEN"):  # the subscription: Claude Code would prefer any of these to it
+            for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                        "CLAUDE_CODE_USE_FOUNDRY"):
+                env.pop(key, None)
+        else:
+            env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         env["NIGHTSHIFT"] = "1"
         env["NIGHTSHIFT_NOTES"] = str(self.notes)
         if env.get("OPENAI_API_KEY") and not env.get("CODEX_API_KEY"):
@@ -484,7 +524,8 @@ class Runner:
         cmd, fmt = agent_command(self.spec["agent"])
         env = self.child_env(dict(extra_env or {}, NIGHTSHIFT_PROMPT_FILE=str(prompt_file)))
         stream = ClaudeStream() if fmt == "claude-json" else None
-        result = {"exit_code": None, "duration": 0.0, "cost": None, "last_text": "", "timed_out": False}
+        result = {"exit_code": None, "duration": 0.0, "cost": None, "last_text": "", "timed_out": False,
+                  "error": None, "resets_at": None}
         t0 = now()
         log_file = open(out_dir / ("%s.log" % label), "a", encoding="utf-8")
         raw_file = open(out_dir / ("%s.raw.jsonl" % label), "a", encoding="utf-8") if stream else None
@@ -543,6 +584,7 @@ class Runner:
         if stream:
             result["cost"] = stream.cost
             result["last_text"] = stream.last_text
+            result["error"], result["resets_at"] = stream.error, stream.resets_at
             if stream.is_error and result["exit_code"] == 0:
                 result["exit_code"] = 1
         if result["timed_out"]:
@@ -556,6 +598,29 @@ class Runner:
             with self.lock:
                 self.state["cost_usd"] = round((self.state.get("cost_usd") or 0) + result["cost"], 4)
         return result
+
+    def run_agent_through_limits(self, make_prompt, out_dir, max_timeout, **kw):
+        """run_agent(), but when the usage limit of the subscription is reached, wait for its reset and run the
+        session again: that is neither a failure of the agent nor a session without progress.
+        If the limit outlasts the budget, the result has a "limit" that says so."""
+        while True:
+            res = self.run_agent(make_prompt(), out_dir, min(max_timeout, max(60, self.remaining())), **kw)
+            if res["error"] != "rate_limit" or self.stop_requested:
+                return res
+            # without a reset time it is a passing overload, or a limit whose end nobody told us
+            wait = max(0, res["resets_at"] + 60 - now()) if res["resets_at"] else self.spec.get("limit_retry", 600)
+            until = iso(now() + wait)
+            if wait >= self.remaining():
+                res["limit"] = "the usage limit of the agent resets at %s, after the end of the time budget" % until
+                return res
+            self.log("Usage limit reached; the shift continues at %s" % until, event=True)
+            self.set(phase="waiting for the usage limit to reset at %s" % until)
+            end = now() + wait
+            while now() < end and not self.stop_requested:
+                time.sleep(1)
+            if self.stop_requested:
+                return res
+            self.set(phase="working")
 
     # ---- workspace ---------------------------------------------------------
 
@@ -673,9 +738,8 @@ class Runner:
             criteria="\n".join("%d. %s" % (i + 1, c["text"]) for i, c in enumerate(crit)))
         self.set(phase="reviewing")
         self.log("Reviewer: judging %d criteria" % len(crit), event=True)
-        timeout = min(self.spec.get("judge_timeout", 1200), max(120, self.remaining() + 600))
-        self.run_agent(prompt, out_dir, timeout, label="judge",
-                       extra_env={"NIGHTSHIFT_MODE": "judge", "NIGHTSHIFT_VERDICT_FILE": str(verdict_file)})
+        self.run_agent_through_limits(lambda: prompt, out_dir, self.spec.get("judge_timeout", 1200), label="judge",
+                                      extra_env={"NIGHTSHIFT_MODE": "judge", "NIGHTSHIFT_VERDICT_FILE": str(verdict_file)})
         # the reviewer must not change the workspace
         self.git("reset", "-q", "--hard", "HEAD")
         verdicts = {}
@@ -729,6 +793,15 @@ class Runner:
                          "automatically after each session: %s\n" % ", ".join("`%s`" % p for p in protect))
             if reverted:
                 extra.append("Last session you changed protected files and they were restored: %s\n" % ", ".join(reverted[:20]))
+        last = next((r for r in self.state["iterations"] if r["n"] == n - 1), {})
+        if last.get("status") == "interrupted":
+            extra.append("# The last session was cut off\n\nThe sandbox was stopped in the middle of session %d. The files it "
+                         "changed are still here, but the notes may be out of date and its background processes are gone. "
+                         "It may have run out of memory%s.\n" % (n - 1, memory_limit()))
+        if last.get("oom"):
+            extra.append("# Warning: out of memory\n\nIn the last session the system killed processes because the sandbox used "
+                         "all of its memory%s. You cannot get more: use less, for example smaller batches, fewer "
+                         "parallel jobs or streaming instead of loading everything.\n" % memory_limit())
         if n > 1 and self.state.get("idle_iterations", 0) > 0:
             extra.append("# Warning\n\nThe last %d session(s) changed nothing in the workspace. If you are stuck, "
                          "try a different approach.\n" % self.state["idle_iterations"])
@@ -824,9 +897,9 @@ class Runner:
             self.log("=" * 30 + " session %d " % n + "=" * 30)
             self.log("Session %d started (%s left)" % (n, fmt_dur(self.remaining())), event=True)
 
-            prompt = self.build_prompt(n, iter_dir, reverted)
-            timeout = min(spec.get("iteration_timeout", 2700), max(60, self.remaining()))
-            res = self.run_agent(prompt, iter_dir, timeout, extra_env={
+            killed = oom_kills()
+            res = self.run_agent_through_limits(
+                lambda: self.build_prompt(n, iter_dir, reverted), iter_dir, spec.get("iteration_timeout", 2700), extra_env={
                 "NIGHTSHIFT_MODE": "work", "NIGHTSHIFT_SESSION": str(n),
                 "NIGHTSHIFT_SUMMARY_FILE": str(iter_dir / "summary.md")})
             record.update(agent_exit=res["exit_code"], cost_usd=res["cost"], timed_out=res["timed_out"])
@@ -859,6 +932,10 @@ class Runner:
                 record["duration"] = round(now() - _parse_iso(record["started_at"]), 1)
                 if record["status"] == "running":
                     record["status"] = "passed" if (checks_ok and checks) else "done"
+                st["crashes"] = 0
+                record["oom"] = oom_kills() > killed
+                if record["oom"]:
+                    self.log("The sandbox ran out of memory%s and processes were killed" % memory_limit(), event=True)
                 self.log("Session %d finished: %s | %d files, +%d -%d | checks %d/%d" % (
                     n, headline[:100], files, ins, dels, sum(c["passed"] for c in checks), len(checks)), event=True)
                 self.save()
@@ -880,13 +957,20 @@ class Runner:
                 self.save()
                 continue
 
+            if res.get("limit"):
+                return "out_of_budget", res["limit"]
+            if res["error"] in LOGIN_ERRORS:  # retrying cannot help
+                return "failed", "the agent's login was refused (%s). Run `nightshift login`, then: %s" % (
+                    first_line(res["last_text"], 150), "nightshift resume %s -e CLAUDE_CODE_OAUTH_TOKEN" % spec["id"])
             if agent_broken:
                 fails = st["agent_failures"]
                 if fails >= spec.get("max_agent_failures", 6):
+                    if record["oom"]:
+                        return "failed", "the agent ran out of memory%s %d times in a row; give the sandbox more" % (memory_limit(), fails)
                     return "failed", "the agent failed to run %d times in a row (see the session log: %s)" % (
                         fails, tail(res["last_text"], 300).replace("\n", " "))
                 wait = min(spec.get("retry_backoff", 60) * (2 ** (fails - 1)), 900)
-                wait = min(wait, max(0, self.remaining()))
+                wait = 0 if record["oom"] else min(wait, max(0, self.remaining()))  # waiting does not free memory
                 self.log("Agent exited with code %s without doing anything; waiting %s before retrying (%d/%d)" % (
                     res["exit_code"], fmt_dur(wait), fails, spec.get("max_agent_failures", 6)), event=True)
                 self.set(phase="backing off")
@@ -961,14 +1045,18 @@ class Runner:
                     st["max_iterations"] = st["iteration"] + int(req.get("add_iterations") or st["max_iterations"])
                 if st.get("max_cost_usd"):
                     st["max_cost_usd"] = (st.get("cost_usd") or 0) + float(req.get("add_cost") or st["max_cost_usd"])
-                st.update(status="running", finished_at=None, reason="", idle_iterations=0, agent_failures=0)
+                st.update(status="running", finished_at=None, reason="", idle_iterations=0, agent_failures=0, crashes=0)
             for name in ("STOP", "BLOCKED.md"):
                 if (ROOT / name).exists():
                     (ROOT / name).unlink()
             self.log("Resumed with %s more time" % fmt_dur(self.remaining()), event=True)
         else:
+            left_cleanly = st.pop("left_cleanly", False)
             if resume.exists():  # resumed after a crash or reboot: the shift simply continues
                 resume.unlink()
+                st["crashes"] = 0
+            elif self.restarted and not left_cleanly:
+                st["crashes"] = st.get("crashes", 0) + 1
             if st["iterations"] and st["iterations"][-1].get("status") == "running":
                 st["iterations"][-1]["status"] = "interrupted"
                 self.log("Sandbox restarted; continuing after an interrupted session", event=True)
@@ -978,8 +1066,14 @@ class Runner:
         signal.signal(signal.SIGINT, self.request_stop)
         threading.Thread(target=self.heartbeat, daemon=True).start()
         try:
+            if st.get("crashes", 0) >= MAX_CRASHES:  # end with a report instead of crashing all night
+                raise SandboxKilled("the sandbox was killed %d times in a row, most likely because it ran out of memory%s"
+                                    % (st["crashes"], memory_limit()))
+            self.save()
             self.setup()
             status, reason = self.loop()
+        except SandboxKilled as exc:
+            status, reason = "failed", str(exc)
         except Exception as exc:
             import traceback
             self.raw_log(traceback.format_exc())
@@ -989,6 +1083,7 @@ class Runner:
             # takes the node away. The session's work is committed. Leave the shift unfinished and
             # exit non-zero, so that whatever restarts the sandbox continues it.
             self.log("Sandbox interrupted by the machine; the shift continues when the sandbox restarts", event=True)
+            st["left_cleanly"] = True
             self.save()
             sys.exit(143)
         self.finalize(status, reason)

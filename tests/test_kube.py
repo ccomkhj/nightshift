@@ -2,11 +2,13 @@
 shifts run against tests/fake_kubectl.py, where a pod is a local process running the real runner."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from nightshift import core, kube
@@ -51,6 +53,9 @@ class ManifestCase(unittest.TestCase):
         self.assertIs(pod["automountServiceAccountToken"], False)  # the sandbox gets no cluster credentials
         self.assertEqual(pod["restartPolicy"], "Never")
         self.assertEqual(job["metadata"]["name"], "nightshift-fix-tests-ab12")
+        for rule in job["spec"]["podFailurePolicy"]["rules"]:      # clusters before 1.35 reject a condition without status
+            for cond in rule.get("onPodConditions", []):
+                self.assertEqual(cond, {"type": "DisruptionTarget", "status": "True"})
 
     def test_pod_patch_reaches_pod_and_container(self):
         m = cluster()
@@ -59,6 +64,53 @@ class ManifestCase(unittest.TestCase):
         self.assertEqual(pod["runtimeClassName"], "gvisor")
         self.assertEqual(pod["containers"][0]["imagePullPolicy"], "Always")
         self.assertEqual(pod["containers"][0]["name"], "sandbox")
+
+    def test_a_patch_adds_volumes_and_keeps_the_workspace(self):
+        m = cluster()
+        patch = {"volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "datasets"}}],
+                 "container": {"volumeMounts": [{"name": "data", "mountPath": "/data", "readOnly": True}]}}
+        pod = kube.pod_spec("x-1", dict(m.sandbox_size({"pod_patch": patch}), image="i"), m)
+        self.assertEqual([v["name"] for v in pod["volumes"]], ["run", "shm", "data"])
+        self.assertEqual([v["mountPath"] for v in pod["containers"][0]["volumeMounts"]],
+                         ["/nightshift", "/workspace", "/dev/shm", "/data"])
+
+    def test_the_io_pod_runs_where_the_shift_ran_without_its_size_and_credentials(self):
+        m = cluster(node_selector={"pool": "agents"}, tolerations=[{"key": "dedicated", "operator": "Exists"}])
+        size = dict(m.sandbox_size({"memory": "64g", "gpus": "1", "pod_patch": {
+            "imagePullSecrets": [{"name": "registry"}], "container": {"resources": {"limits": {"example.com/fpga": "1"}}}}}), image="private/img:1")
+        pod = kube.io_manifest("x-1", size, m)["spec"]
+        c = pod["containers"][0]
+        self.assertEqual((c["image"], pod["imagePullSecrets"]), ("private/img:1", [{"name": "registry"}]))
+        self.assertEqual((pod["nodeSelector"], pod["tolerations"]), ({"pool": "agents"}, [{"key": "dedicated", "operator": "Exists"}]))
+        self.assertEqual(c["resources"]["limits"], {"cpu": "1", "memory": "2Gi"})
+        self.assertNotIn("envFrom", c)
+        self.assertIn({"name": "run", "mountPath": "/workspace", "subPath": "workspace"}, c["volumeMounts"])  # `nightshift shell`
+
+    def test_a_manifest_holds_the_shift_but_no_credentials(self):
+        m = cluster(namespace="team")
+        with tempfile.TemporaryDirectory() as tmp:
+            upload = Path(tmp) / "u.tar"
+            upload.write_bytes(b"tar")
+            text = m.manifest("x-1", upload, {"name": "mine", "optional": False}, "img", {"memory": "2g"})
+            upload.write_bytes(os.urandom(1100000))
+            with self.assertRaises(core.NightshiftError):
+                m.manifest("x-1", upload, {"name": "mine", "optional": False}, "img", {})
+        objs = {o["kind"]: o for o in map(json.loads, text.split("\n---\n"))}
+        self.assertEqual(sorted(objs), ["ConfigMap", "Job", "PersistentVolumeClaim"])
+        self.assertEqual({o["metadata"]["namespace"] for o in objs.values()}, {"team"})
+        size = json.loads(objs["PersistentVolumeClaim"]["metadata"]["annotations"][kube.ANN_SIZE])
+        for pod in (objs["Job"]["spec"]["template"]["spec"], kube.pod_spec("x-1", size, m)):   # the second one: `nightshift resume`
+            self.assertEqual(pod["containers"][0]["envFrom"], [{"secretRef": {"name": "mine", "optional": False}}])
+        with tempfile.TemporaryDirectory() as home, unittest.mock.patch.dict(os.environ, NIGHTSHIFT_HOME=home):
+            with self.assertRaises(core.NightshiftError):
+                core.launch(core.DockerMachine("local"), "x", agent_cmd="true", no_repo=True, manifest_secret="mine")
+
+    def test_the_example_role_grants_what_check_asks_for(self):
+        text = (REPO / "docs" / "kubernetes-namespace.yaml").read_text()
+        granted = set()
+        for resources, verbs in re.findall(r"resources: \[(.*?)\]\n\s+verbs: \[(.*?)\]", text):
+            granted |= {(v, r) for v in verbs.split(", ") for r in resources.split(", ")}
+        self.assertLessEqual({(v, r.split(".")[0]) for v, r in kube.PERMISSIONS}, granted)
 
     def test_options_of_the_other_backend_are_errors(self):
         with self.assertRaises(core.NightshiftError):
@@ -145,7 +197,7 @@ class FakeClusterCase(unittest.TestCase):
 
     def test_a_whole_shift_then_a_bigger_resume(self):
         out = self.cli("demo", "--on", "big")
-        self.assertIn("Sandbox size: 2 CPU, 4Gi memory, 20Gi disk", out)   # cluster default, built-in defaults
+        self.assertIn("Sandbox size: 1 CPU, 1Gi memory, 20Gi disk", out)   # the demo is small, the volume has the default size
         repo = [l.split(":", 1)[1].strip() for l in out.splitlines() if "Demo repository" in l][0]
         rid = json.loads(self.cli("ls", "--json"))[0]["id"]
         st = self.wait_for(rid, core.TERMINAL + ("lost",))
@@ -173,6 +225,37 @@ class FakeClusterCase(unittest.TestCase):
         self.cli("rm", rid)
         self.assertEqual(json.loads(self.cli("ls", "--json")), [])
         self.assertEqual(self.objects(), {})
+
+    def test_a_cluster_that_refuses_the_pod_is_an_error_at_once(self):
+        message = 'pods "nightshift-x" is forbidden: violates PodSecurity "restricted:latest"'
+        (self.kube_dir / "refuse-pods").write_text(message)
+        rc, _, err = self.cli_split("run", "--on", "big", "--no-repo", "--agent-cmd", "true", "--goal", "x")
+        self.assertEqual(rc, 1)
+        self.assertIn(message, err)
+        self.assertEqual(self.objects(), {})
+        # a quota that fills up later: the shift waits, and says for what
+        size = dict(self.m.sandbox_size({}), image="img")
+        self.m.create([{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {
+            "name": "nightshift-late", "labels": {kube.LABEL: "late"},
+            "annotations": {kube.ANN_SIZE: json.dumps(size)}}}, kube.job_manifest("late", size, self.m)], "test")
+        st = self.m.get_state("late")
+        self.assertEqual(st["status"], "starting")
+        self.assertIn(message, st["reason"])
+
+    def test_ended_shifts_say_so_and_resume_can_replace_credentials(self):
+        (core.home() / "env").write_text("TOKEN=expired\n")
+        agent = """sh -c 'case "$TOKEN" in renewed-*) touch done.txt;; *) exit 1;; esac'"""
+        rec = core.launch(self.m, "Use the token", checks=["test -f done.txt"], agent_cmd=agent, no_repo=True,
+                          extra_spec={"no_summary": True, "max_agent_failures": 1}, say=lambda m: None)
+        rid = rec["id"]
+        self.assertEqual(self.wait_for(rid, core.TERMINAL)["status"], "failed")
+        self.assertIn("already ended: failed", self.cli("stop", rid))
+        self.assertIn("this shift has ended", self.cli("tell", "hi", "--id", rid))
+        self.assertIn("Session 1 finished", self.cli("logs", "-f", rid))       # returns instead of waiting forever
+        self.cli("resume", rid, "-e", "TOKEN=renewed-4711")
+        self.assertIn("Report written", self.cli("logs", "-f", rid))           # follows to the end of the shift, then returns
+        self.assertEqual(self.wait_for(rid, core.TERMINAL)["status"], "succeeded")
+        self.assertNotIn("renewed-4711", (self.kube_dir / "calls.log").read_text())   # no credentials in process arguments
 
     def slow_shift(self):
         # session 1 hangs; any later session finishes the job
@@ -266,7 +349,7 @@ class FakeClusterCase(unittest.TestCase):
 
             self.m.wait_running = lambda rid, say: (_ for _ in ()).throw(KeyboardInterrupt())
             size = dict(self.m.sandbox_size({}), image="img")
-            self.m.apply([{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {
+            self.m.create([{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {
                 "name": "nightshift-pending-2", "labels": {kube.LABEL: "pending-2"},
                 "annotations": {kube.ANN_SIZE: json.dumps(size)}}}, kube.job_manifest("pending-2", size, self.m)], "test")
             st = self.m.get_state("pending-2")

@@ -19,8 +19,11 @@ When the runner finishes, the pod ends and the cluster can release the node. Rea
 files after that goes through a small short-lived "io" pod that mounts the volume.
 
 The sandbox gets no Kubernetes credentials: no service account token is mounted.
+docs/kubernetes-namespace.yaml is a namespace with the least a user of this backend needs.
 """
+import base64
 import copy
+import gzip
 import json
 import shlex
 import threading
@@ -32,21 +35,29 @@ from .core import Machine, NightshiftError
 
 LABEL = "nightshift.run"           # value: the shift id
 ROLE = "nightshift.role"           # "shift" (the Job's pods) or "io"
-ANN_SIZE = "nightshift.dev/sandbox"  # on the PVC: {"image", "cpu", "memory", "gpus", "pod_patch"}
+ANN_SIZE = "nightshift.dev/sandbox"  # on the PVC: {"image", "cpu", "memory", "gpus", "pod_patch", "secret"}
 ANN_STATE = "nightshift.dev/state"   # on the PVC: compact state of a shift whose pod is gone
 DEFAULT_SIZE = {"cpu": "2", "memory": "8Gi", "storage": "20Gi"}
 DEFAULT_IMAGE_REPO = "ghcr.io/ccomkhj/nightshift-sandbox"
 GPU_RESOURCE = "nvidia.com/gpu"
 START_TIMEOUT = 1800               # a new node, a volume and a large image can take a while
-IO_TTL = 900                       # an io pod removes itself after this many idle seconds
+IO_TTL = 900                       # an io pod ends by itself after this many seconds
+NO_POD = "the pod is being created"
+MANIFEST_LIMIT = 1000 * 1000       # a ConfigMap holds at most 1 MiB
+NO_UPLOAD = 64                     # exit code of a pod that never received its upload
+# what nightshift does in the namespace, as (verb, resource)
+PERMISSIONS = [(verb, res) for res, verbs in (
+    ("jobs.batch", "get list watch create delete"), ("persistentvolumeclaims", "get list create patch delete"),
+    ("secrets", "get list create patch delete"), ("configmaps", "list create delete"), ("pods", "get list watch create delete"), ("pods/exec", "create"))
+    for verb in verbs.split()]
 STATE_KEYS = ("id", "goal", "status", "phase", "reason", "agent", "branch", "started_at", "finished_at",
               "budget_seconds", "spent_seconds", "cost_usd", "iteration", "diff")
 
 # The pod waits for the upload, then becomes the runner. A pod that replaces a lost one
 # finds the run directory already there and continues at once.
 BOOT = ("i=0; until [ -f /nightshift/.ready ]; do i=$((i+1)); "
-        "if [ $i -gt %d ]; then echo 'nightshift: nothing was uploaded' >&2; exit 1; fi; sleep 1; done; "
-        "exec python3 /nightshift/runner.py" % START_TIMEOUT)
+        "if [ $i -gt %d ]; then echo 'nightshift: nothing was uploaded' >&2; exit %d; fi; sleep 1; done; "
+        "exec python3 /nightshift/runner.py" % (START_TIMEOUT, NO_UPLOAD))
 BAD_IMAGE = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull")
 
 
@@ -55,19 +66,22 @@ def obj_name(run_id):
 
 
 def merge(base, patch):
-    """Deep-merge `patch` into `base` (dicts merge, everything else is replaced)."""
+    """Deep-merge `patch` into `base`. Dicts merge, lists of objects (volumes, volumeMounts, env, ...)
+    are added to, everything else is replaced."""
     for key, value in patch.items():
-        if isinstance(value, dict) and isinstance(base.get(key), dict):
-            merge(base[key], value)
+        old = base.get(key)
+        if isinstance(value, dict) and isinstance(old, dict):
+            merge(old, value)
+        elif isinstance(value, list) and isinstance(old, list) and all(isinstance(v, dict) for v in value + old):
+            base[key] = old + value
         else:
             base[key] = value
     return base
 
 
-def job_manifest(run_id, size, cluster):
-    """The Job of a shift. `size` is the ANN_SIZE record; `cluster` a KubeMachine."""
+def pod_spec(run_id, size, cluster):
+    """The pod of a shift. `size` is the ANN_SIZE record; `cluster` a KubeMachine."""
     name = obj_name(run_id)
-    labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id}
     resources = {"cpu": size["cpu"], "memory": size["memory"]}
     limits = dict(resources)
     tolerations = list(cluster.tolerations)
@@ -76,7 +90,7 @@ def job_manifest(run_id, size, cluster):
         tolerations.append({"key": cluster.gpu_resource, "operator": "Exists", "effect": "NoSchedule"})
     container = {
         "name": "sandbox", "image": size["image"], "command": ["sh", "-c", BOOT], "workingDir": "/workspace",
-        "envFrom": [{"secretRef": {"name": name}}],
+        "envFrom": [{"secretRef": size.get("secret") or {"name": name}}],
         # requests == limits: the pod is in the Guaranteed class, the last one evicted under pressure
         "resources": {"requests": resources, "limits": limits},
         "volumeMounts": [{"name": "run", "mountPath": "/nightshift"},
@@ -100,37 +114,42 @@ def job_manifest(run_id, size, cluster):
     patch = copy.deepcopy(size.get("pod_patch") or {})
     merge(container, patch.pop("container", {}))
     merge(pod, patch)
+    return pod
+
+
+def job_manifest(run_id, size, cluster):
+    labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id}
     return {
-        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name, "labels": labels},
+        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": obj_name(run_id), "labels": labels},
         "spec": {
-            "backoffLimit": 3,
-            # losing the node is not a failure of the shift: it does not count against backoffLimit
-            "podFailurePolicy": {"rules": [{"action": "Ignore", "onPodConditions": [{"type": "DisruptionTarget"}]}]},
+            # a safety net: the runner itself gives up after a few crashes in a row, and can then still report
+            "backoffLimit": 10,
+            "podFailurePolicy": {"rules": [
+                {"action": "FailJob", "onExitCodes": {"containerName": "sandbox", "operator": "In", "values": [NO_UPLOAD]}},
+                # losing the node is not a failure of the shift: it does not count against backoffLimit.
+                # `status` looks redundant, but clusters before 1.35 reject the Job without it
+                {"action": "Ignore", "onPodConditions": [{"type": "DisruptionTarget", "status": "True"}]}]},
             "template": {
                 "metadata": {"labels": dict(labels, **{ROLE: "shift"}),
                              # an overnight run must not be moved to save a few cents
                              "annotations": {"cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
                                              "karpenter.sh/do-not-disrupt": "true"}},
-                "spec": pod},
+                "spec": pod_spec(run_id, size, cluster)},
         },
     }
 
 
-def io_manifest(run_id, image):
-    """A small pod that mounts the run directory of a shift whose own pod is gone."""
-    name = obj_name(run_id)
-    return {
-        "apiVersion": "v1", "kind": "Pod",
-        "metadata": {"name": name + "-io", "labels": {"app.kubernetes.io/name": "nightshift", LABEL: run_id, ROLE: "io"}},
-        "spec": {
-            "restartPolicy": "Never", "automountServiceAccountToken": False, "enableServiceLinks": False,
-            "terminationGracePeriodSeconds": 1,
-            "containers": [{"name": "sandbox", "image": image, "command": ["sleep", str(IO_TTL)],
-                            "resources": {"requests": {"cpu": "50m", "memory": "128Mi"}},
-                            "volumeMounts": [{"name": "run", "mountPath": "/nightshift"}]}],
-            "volumes": [{"name": "run", "persistentVolumeClaim": {"claimName": name}}],
-        },
-    }
+def io_manifest(run_id, size, cluster):
+    """A small pod that mounts the volume of a shift whose own pod is gone. It is the shift's pod
+    (so it can pull the same image and run on the same nodes) without its size and credentials."""
+    pod = pod_spec(run_id, dict(size, gpus=None), cluster)
+    pod["terminationGracePeriodSeconds"] = 1
+    box = pod["containers"][0]
+    box.pop("envFrom")
+    box["command"] = ["sleep", str(IO_TTL)]
+    box["resources"] = {"requests": {"cpu": "50m", "memory": "128Mi"}, "limits": {"cpu": "1", "memory": "2Gi"}}
+    labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id, ROLE: "io"}
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": obj_name(run_id) + "-io", "labels": labels}, "spec": pod}
 
 
 def pod_wait_reason(pod):
@@ -138,19 +157,24 @@ def pod_wait_reason(pod):
     status = pod.get("status") or {}
     for cs in status.get("containerStatuses") or []:
         waiting = (cs.get("state") or {}).get("waiting") or {}
+        if waiting.get("reason") == "ContainerCreating":
+            return "preparing the volume and the image (the first pull of an image on a node can take minutes)"
         if waiting.get("reason"):
             return ("%s %s" % (waiting["reason"], waiting.get("message") or "")).strip()
     for cond in status.get("conditions") or []:
         if cond.get("type") == "PodScheduled" and cond.get("status") != "True":
             return "waiting for a node: %s" % (cond.get("message") or cond.get("reason") or "not scheduled yet")
-    return "the pod is being created"
+    return NO_POD
 
 
 def pod_failure(pod, size):
     """What killed a failed pod, if the cluster knows, phrased with the way out."""
     status = pod.get("status") or {}
     for cs in status.get("containerStatuses") or []:
-        if ((cs.get("state") or {}).get("terminated") or {}).get("reason") == "OOMKilled":
+        ended = (cs.get("state") or {}).get("terminated") or {}
+        if ended.get("exitCode") == NO_UPLOAD:
+            return "the upload never arrived, so the shift did not start. Delete it with `nightshift rm` and run it again"
+        if ended.get("reason") == "OOMKilled":
             return ("the sandbox ran out of memory (limit %s). Give it more: nightshift resume %s --memory <SIZE>"
                     % ((size or {}).get("memory", "?"), pod["metadata"]["labels"].get(LABEL, "")))
     if status.get("reason") == "Evicted":
@@ -185,13 +209,14 @@ def classify(group):
         done = finished or any(c.get("type") in ("Complete", "Failed") and c.get("status") == "True"
                    for c in (job.get("status") or {}).get("conditions") or [])
         if not done and not job["metadata"].get("deletionTimestamp"):
-            out["waiting"] = "the pod is being created"
+            out["waiting"] = NO_POD
     return out
 
 
 class KubeMachine(Machine):
     """A namespace in a Kubernetes cluster."""
     kind = "k8s"
+    has_manifest = True
     _io_locks = {}
     _io_guard = threading.Lock()
 
@@ -239,9 +264,29 @@ class KubeMachine(Machine):
             raise NightshiftError("Cannot reach cluster '%s': %s" % (self.name, err.strip()[-300:]))
         return json.loads(out).get("items", [])
 
-    def apply(self, objects, what):
-        body = json.dumps({"apiVersion": "v1", "kind": "List", "items": objects})
-        self.must(["apply", "-f", "-"], what, stdin=body.encode())
+    def create(self, objects, what, dry_run=False):
+        """`kubectl create`, not `apply`: apply would copy the Secret in clear text into an annotation.
+        Separate documents, not a List: kubectl leaves the validation of those to the cluster."""
+        body = "\n---\n".join(json.dumps(o) for o in objects)
+        self.must(["create", "-f", "-"] + (["--dry-run=server"] if dry_run else []), what, stdin=body.encode())
+
+    def preflight(self, run_id, size, objects=()):
+        """Ask the cluster whether it would accept these objects and the pod of the Job. A Job is always
+        accepted; when a policy or quota then forbids its pod, the shift would wait forever."""
+        pod = {"apiVersion": "v1", "kind": "Pod", "spec": pod_spec(run_id, size, self),
+               "metadata": {"name": obj_name(run_id) + "-check", "labels": {LABEL: run_id}}}
+        try:
+            self.create(list(objects) + [pod], "Starting a sandbox here is not allowed: the check", dry_run=True)
+        except NightshiftError as exc:
+            if "does not support dry run" not in str(exc):  # an admission webhook we cannot ask
+                raise
+
+    def why_no_pod(self, run_id):
+        """The Job controller's own words when it cannot create the pod (a quota, a policy)."""
+        rc, out, _ = self.kubectl(["get", "events", "-o", "json", "--field-selector",
+                                   "involvedObject.kind=Job,reason=FailedCreate,involvedObject.name=" + obj_name(run_id)], timeout=30)
+        events = json.loads(out).get("items", []) if rc == 0 else []  # optional: a user may not read events
+        return "the cluster refuses the pod: %s" % events[-1].get("message") if events else NO_POD
 
     def delete(self, what, wait=True):
         # foreground: a Job is gone only when its pods are, so the volume is free afterwards
@@ -282,13 +327,12 @@ class KubeMachine(Machine):
             res.update(ok=False, status="Namespace %s does not exist" % self.namespace,
                        hint="kubectl --context %s create namespace %s" % (self.context, self.namespace))
         else:
-            needed = ["jobs.batch", "persistentvolumeclaims", "secrets", "pods", "pods/exec"]
-            with ThreadPoolExecutor(max_workers=len(needed)) as pool:
-                allowed = list(pool.map(lambda r: self.kubectl(["auth", "can-i", "create", r], timeout=30)[0] == 0, needed))
-            denied = [r for r, yes in zip(needed, allowed) if not yes]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                allowed = list(pool.map(lambda p: self.kubectl(["auth", "can-i"] + list(p), timeout=30)[0] == 0, PERMISSIONS))
+            denied = ["%s %s" % p for p, yes in zip(PERMISSIONS, allowed) if not yes]
             if denied:
-                res.update(ok=False, status="You may not create %s in namespace %s" % (", ".join(denied), self.namespace),
-                           hint="ask for a Role in that namespace that allows it")
+                res.update(ok=False, status="You may not %s in namespace %s" % (", ".join(denied), self.namespace),
+                           hint="have an admin apply https://github.com/ccomkhj/nightshift/blob/main/docs/kubernetes-namespace.yaml")
         rc, out, _ = self.kubectl(["get", "nodes", "-o", "json"], timeout=30)  # optional: many users may not list nodes
         if rc == 0:
             nodes = [n["status"].get("allocatable") or {} for n in json.loads(out).get("items", [])]
@@ -333,21 +377,11 @@ class KubeMachine(Machine):
         return "%s:%s" % (DEFAULT_IMAGE_REPO, core.dockerfile_hash(dockerfile))
 
     def start(self, run_id, upload, env, image, opts, say):
-        name = obj_name(run_id)
-        labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id}
         size = dict(self.sandbox_size(opts), image=image)
-        storage = core.fmt_size(core.parse_size(opts.get("storage") or self.size.get("storage") or DEFAULT_SIZE["storage"]))
-        claim = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": storage}}}
-        if self.storage_class:
-            claim["storageClassName"] = self.storage_class
-        objects = [
-            {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name, "labels": labels}, "stringData": env},
-            {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
-             "metadata": {"name": name, "labels": labels, "annotations": {ANN_SIZE: json.dumps(size)}}, "spec": claim},
-            job_manifest(run_id, size, self),
-        ]
+        objects = self.objects(run_id, size, env, opts)
+        self.preflight(run_id, size, objects)
         try:
-            self.apply(objects, "Creating the sandbox")
+            self.create(objects, "Creating the sandbox")
             pod = self.wait_running(run_id, say)
             with open(str(upload), "rb") as fh:
                 self.must(["exec", "-i", pod, "-c", "sandbox", "--", "sh", "-c",
@@ -357,6 +391,45 @@ class KubeMachine(Machine):
             self.delete(["job,secret,pvc", "-l", LABEL + "=" + run_id], wait=False)
             raise
 
+    def objects(self, run_id, size, env, opts):
+        """The Secret, PersistentVolumeClaim and Job of a shift."""
+        name = obj_name(run_id)
+        labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id}
+        storage = core.fmt_size(core.parse_size(opts.get("storage") or self.size.get("storage") or DEFAULT_SIZE["storage"]))
+        claim = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": storage}}}
+        if self.storage_class:
+            claim["storageClassName"] = self.storage_class
+        return [
+            {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name, "labels": labels}, "stringData": env},
+            {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+             "metadata": {"name": name, "labels": labels, "annotations": {ANN_SIZE: json.dumps(size)}}, "spec": claim},
+            job_manifest(run_id, size, self),
+        ]
+
+    def manifest(self, run_id, upload, secret, image, opts):
+        """A shift for `kubectl create -f`. It is what start() creates, except that the upload travels in a
+        ConfigMap and the credentials are a Secret of the namespace that the user made beforehand."""
+        self.reject(opts, "docker_args")
+        name = obj_name(run_id)
+        with open(str(upload), "rb") as fh:
+            blob = gzip.compress(fh.read(), mtime=0)
+        if len(blob) > MANIFEST_LIMIT:
+            raise NightshiftError("The repository is too large for a manifest (%.1f MB compressed, at most %.1f). Start it with "
+                                  "`nightshift run` instead." % (len(blob) / 1e6, MANIFEST_LIMIT / 1e6))
+        size = dict(self.sandbox_size(opts), image=image, secret=secret)
+        _, claim, job = self.objects(run_id, size, {}, opts)
+        config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "labels": claim["metadata"]["labels"]},
+                  "binaryData": {"upload.tar.gz": base64.b64encode(blob).decode()}}
+        pod = job["spec"]["template"]["spec"]
+        pod["volumes"].append({"name": "upload", "configMap": {"name": name}})
+        box = pod["containers"][0]
+        box["volumeMounts"].append({"name": "upload", "mountPath": "/upload"})
+        box["command"] = ["sh", "-c", "[ -f /nightshift/.ready ] || { tar -xzf /upload/upload.tar.gz -C /nightshift && "
+                                      "touch /nightshift/.ready; } || exit %d; exec python3 /nightshift/runner.py" % NO_UPLOAD]
+        for obj in (config, claim, job):
+            obj["metadata"]["namespace"] = self.namespace
+        return "\n---\n".join(json.dumps(o, indent=1) for o in (config, claim, job)) + "\n"
+
     def wait_running(self, run_id, say, timeout=START_TIMEOUT):
         """Wait for the shift pod to run; report what the cluster is waiting for. Returns the pod name."""
         deadline, last = time.time() + timeout, None
@@ -364,7 +437,9 @@ class KubeMachine(Machine):
             view = classify(self.group(run_id))
             if view["pod"]:
                 return view["pod"]
-            reason = view["waiting"] or view["failure"] or "the pod is being created"
+            reason = view["waiting"] or view["failure"] or "it ended at once"
+            if reason == NO_POD:
+                reason = self.why_no_pod(run_id)
             if any(reason.startswith(bad) for bad in BAD_IMAGE):
                 raise NightshiftError("The cluster cannot pull the sandbox image:\n%s" % reason)
             if view["waiting"] is None:
@@ -387,9 +462,12 @@ class KubeMachine(Machine):
         view = classify(group)
         if view["pod"]:
             rc, out, _ = self.kubectl(["exec", view["pod"], "-c", "sandbox", "--", "cat", "/nightshift/state.json"], timeout=45)
+            if rc != 0 and self.has_ended(run_id, view["pod"]):
+                return self.shift_state(run_id, self.group(run_id), full)
             return core.finish_state(self.parse_state(out if rc == 0 else ""), run_id, self.name, True)
         if view["waiting"] is not None:
-            return core.finish_state({"status": "starting", "phase": "scheduling", "reason": view["waiting"]},
+            reason = self.why_no_pod(run_id) if view["waiting"] == NO_POD else view["waiting"]
+            return core.finish_state({"status": "starting", "phase": "scheduling", "reason": reason},
                                      run_id, self.name, False)
         snapshot = group.get("snapshot")
         if snapshot and not full:
@@ -431,16 +509,44 @@ class KubeMachine(Machine):
                 self.delete(["pod", name])
                 io = None
             if not io:
-                self.apply([io_manifest(run_id, group["size"]["image"])], "Reaching the shift's volume")
+                try:
+                    self.create([io_manifest(run_id, group["size"], self)], "Reaching the shift's volume")
+                except NightshiftError as exc:
+                    if "AlreadyExists" not in str(exc):  # the dashboard or a teammate was faster
+                        raise
             rc, _, err = self.kubectl(["wait", "--for=condition=Ready", "pod/" + name, "--timeout=300s"], timeout=330)
             if rc != 0:
+                io = classify(self.group(run_id))["io"]
                 raise NightshiftError("Could not mount the volume of shift %s on cluster '%s':\n%s"
-                                      % (run_id, self.name, err.strip()[-600:]))
+                                      % (run_id, self.name, pod_wait_reason(io) if io else err.strip()[-600:]))
             return name
 
-    def sh_argv(self, run_id, script, tty=False):
+    def has_ended(self, run_id, pod):
+        """After a failed exec: was it because the pod has just ended? For some seconds the cluster still calls
+        such a pod running. If so, wait until the cluster has noticed, so that the caller can look again."""
+        if self.kubectl(["exec", pod, "-c", "sandbox", "--", "true"], timeout=45)[0] == 0:
+            return False
+        for _ in range(30):
+            if classify(self.group(run_id))["pod"] != pod:
+                return True
+            time.sleep(1)
+        return False
+
+    def exec_argv(self, pod, script, tty=False):
         return self.argv(["exec", "-i"] + (["-t"] if tty else []) +
-                         [self.pod_for(run_id), "-c", "sandbox", "--", "sh", "-c", "cd /nightshift && " + script])
+                         [pod, "-c", "sandbox", "--", "sh", "-c", "cd /nightshift && " + script])
+
+    def sh_argv(self, run_id, script, tty=False):
+        return self.exec_argv(self.pod_for(run_id), script, tty)
+
+    def sh(self, run_id, script, stdin=None, timeout=180, text=True):
+        pod = self.pod_for(run_id)
+        run = lambda: core.run_argv(self.exec_argv(pod, script), stdin, timeout, text, "cluster '%s'" % self.name)
+        res = run()
+        if res[0] != 0 and not pod.endswith("-io") and self.has_ended(run_id, pod):
+            pod = self.pod_for(run_id)
+            res = run()
+        return res
 
     def shell_argv(self, run_id):
         return self.sh_argv(run_id, "cd /workspace && exec bash", tty=True)
@@ -463,7 +569,11 @@ class KubeMachine(Machine):
         view = classify(group)
         if view["pod"] or view["waiting"] is not None:
             raise NightshiftError("Shift %s is still running. Stop it first:  nightshift stop %s" % (run_id, run_id))
-        size = dict(self.sandbox_size(opts, base=group["size"]), image=group["size"]["image"])
+        size = dict(self.sandbox_size(opts, base=group["size"]), image=group["size"]["image"], secret=group["size"].get("secret"))
+        self.preflight(run_id, size)
+        if opts.get("env"):  # through stdin: arguments are visible to every user of this computer
+            self.must(["patch", "secret", (size["secret"] or {}).get("name", name), "--type=merge", "--patch-file=/dev/stdin"], "Updating the credentials",
+                      stdin=json.dumps({"stringData": opts["env"]}).encode())
         if opts.get("storage"):
             patch = {"spec": {"resources": {"requests": {"storage": core.fmt_size(core.parse_size(opts["storage"]))}}}}
             self.must(["patch", "pvc", name, "--type=merge", "-p", json.dumps(patch)], "Growing the volume")
@@ -472,10 +582,10 @@ class KubeMachine(Machine):
         self.delete(["job/" + name, "pod/" + name + "-io"])  # the volume attaches to one node at a time
         self.must(["annotate", "--overwrite", "pvc", name, "%s=%s" % (ANN_SIZE, json.dumps(size)), ANN_STATE + "-"],
                   "Resuming the shift")
-        self.apply([job_manifest(run_id, size, self)], "Resuming the shift")
+        self.create([job_manifest(run_id, size, self)], "Resuming the shift")
 
     def remove(self, run_id):
-        self.delete(["job,pod,secret,pvc", "-l", LABEL + "=" + run_id], wait=False)
+        self.delete(["job,pod,secret,configmap,pvc", "-l", LABEL + "=" + run_id], wait=False)
 
     def export_bundle(self, run_id, rng, image):
         return self.sh(run_id, "git -c safe.directory=* -C workspace bundle create - %s" % shlex.quote(rng),

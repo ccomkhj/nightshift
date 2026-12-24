@@ -100,7 +100,8 @@ def start_job(payload):
                 protect=[p for p in payload.get("protect", []) if p.strip()], setup=payload.get("setup") or None,
                 repo_dir=payload.get("repo") or ".", no_repo=not payload.get("repo"),
                 max_cost=payload.get("max_cost") or None, cpu=payload.get("cpu") or None,
-                memory=payload.get("memory") or None, gpus=payload.get("gpus") or None, say=lambda m: job["lines"].append(m.strip()))
+                memory=payload.get("memory") or None, gpus=payload.get("gpus") or None,
+                storage=payload.get("storage") or None, say=lambda m: job["lines"].append(m.strip()))
             job["run_id"] = rec["id"]
             CACHE.clear()
         except NightshiftError as exc:

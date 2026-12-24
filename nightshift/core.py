@@ -30,19 +30,22 @@ PKG = Path(__file__).resolve().parent
 TERMINAL = ("succeeded", "out_of_budget", "stalled", "blocked", "stopped", "failed")
 LOST = "the sandbox is not running (try `nightshift resume`)"
 
+CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # the user's Claude subscription, see login.py
+# Other ways to pay for Claude Code. They are never picked up from the shell, only from an explicit --env:
+# Claude Code prefers them to the subscription, so an exported API key would silently be billed per use.
+CLAUDE_BILLED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                 "CLAUDE_CODE_USE_FOUNDRY")
+
 # credentials forwarded into the sandbox automatically when present locally
 AGENT_ENV = {
-    "claude": ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-               "ANTHROPIC_MODEL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"],
+    "claude": [CLAUDE_TOKEN, "ANTHROPIC_MODEL"],
     "codex": ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "custom": [],
 }
 AGENT_REQUIRED = {
-    "claude": (["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX"],
-               "Set ANTHROPIC_API_KEY, or run `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN to use your "
-               "Claude subscription."),
+    "claude": ([CLAUDE_TOKEN] + list(CLAUDE_BILLED),
+               "Run `nightshift login` once to use your Claude subscription."),
     "codex": (["OPENAI_API_KEY", "CODEX_API_KEY"], "Set OPENAI_API_KEY."),
     "gemini": (["GEMINI_API_KEY", "GOOGLE_API_KEY"], "Set GEMINI_API_KEY."),
 }
@@ -95,6 +98,18 @@ def env_file_values():
                 k, v = line.split("=", 1)
                 values[k.strip().replace("export ", "")] = v.strip().strip('"').strip("'")
     return values
+
+
+def save_env_value(name, value):
+    """Set one line of ~/.nightshift/env, readable only by the user. Returns the path."""
+    path = home() / "env"
+    lines = path.read_text().splitlines() if path.exists() else []
+    lines = [l for l in lines if l.strip().replace("export ", "").split("=", 1)[0].strip() != name]
+    tmp = path.with_suffix(".tmp")
+    with open(os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+        fh.write("\n".join(lines + ["%s=%s" % (name, value)]) + "\n")
+    os.replace(str(tmp), str(path))
+    return path
 
 
 def registry_dir():
@@ -193,6 +208,7 @@ class Machine:
     that directory lives. Reading files, messages, archives and logs are built on it here.
     """
     kind = None
+    has_manifest = False
 
     def __init__(self, name):
         self.name = name
@@ -225,6 +241,11 @@ class Machine:
     def start(self, run_id, upload, env, image, opts, say):
         """Create the sandbox, unpack the tar file `upload` into its run directory and start
         the runner there with `env`. On failure nothing is left behind."""
+        raise NotImplementedError
+
+    def manifest(self, run_id, upload, secret, image, opts):
+        """The same as start(), as text for the user to submit. Only backends that have such a format do this.
+        `secret` says where the sandbox finds its environment: {"name", "optional"}."""
         raise NotImplementedError
 
     def fetch_states(self, run_id=None):
@@ -300,13 +321,28 @@ class Machine:
         return len(data)
 
     def follow_logs(self, run_id):
-        """Let the shift log flow to our terminal until interrupted. Returns the exit code."""
+        """Let the shift log flow to our terminal until the shift ends or we are interrupted. Returns the exit code."""
+        st = self.get_state(run_id)
+        if not st["alive"] and st["status"] != "starting":
+            sys.stdout.write(self.read_file(run_id, "run.log", tail_bytes=20000))
+            sys.stdout.flush()
+            return 0
         try:
-            return subprocess.run(self.sh_argv(run_id, "tail -n 200 -F run.log 2>/dev/null"),
-                                  stdin=subprocess.DEVNULL).returncode
+            proc = subprocess.run(self.sh_argv(run_id, FOLLOW_SCRIPT), stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
         except KeyboardInterrupt:
             return 130
+        if proc.returncode != 0:
+            if self.get_state(run_id)["status"] in TERMINAL:  # the sandbox went away under us because the shift ended
+                return 0
+            sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+        return proc.returncode
 
+
+# state.json is written with one space of indentation, so this matches the status of the shift, not of a session.
+# RESUME exists until the runner has taken note of it: until then the status is that of the previous end.
+FOLLOW_SCRIPT = r"""{ tail -n 200 -F run.log 2>/dev/null & t=$!
+while kill -0 $t 2>/dev/null && { [ -f RESUME ] || ! grep -qE '^ "status": "(%s)"' state.json 2>/dev/null; }; do sleep 2; done
+sleep 1; kill $t 2>/dev/null; true; }""" % "|".join(TERMINAL)
 
 CHECK_SCRIPT = r"""
 echo "os=$(uname -sm)"
@@ -536,7 +572,7 @@ class DockerMachine(Machine):
                   "Stopping the shift", timeout=150)
 
     def resume(self, run_id, add="2h", opts=None):
-        self.reject(opts, "cpu", "memory", "gpus", "storage")
+        self.reject(opts, "cpu", "memory", "gpus", "storage", "env")
         req = json.dumps({"add_seconds": parse_duration(add)})
         self.must('cat > "$BASE"/%s/RESUME && rm -f "$BASE"/%s/STOP && $DOCKER start nightshift-%s >/dev/null'
                   % (run_id, run_id, run_id), "Resuming the shift", stdin=req.encode())
@@ -671,6 +707,28 @@ def pack_repo(repo, dest):
     return {"head": head, "dirty": snapshot != head, "untracked": len(untracked), "size": os.path.getsize(str(dest))}
 
 
+def read_env_flags(flags, saved):
+    """--env NAME=VALUE, or NAME to take the value from the shell or ~/.nightshift/env."""
+    env = {}
+    for item in flags or []:
+        name, eq, value = item.partition("=")
+        if not eq:
+            value = os.environ.get(name, saved.get(name))
+        if value is None:
+            raise NightshiftError("--env %s: that variable is not set in your shell" % name)
+        env[name] = value
+    if any(env.get(k) for k in CLAUDE_BILLED):
+        env.setdefault(CLAUDE_TOKEN, "")  # asked for by name, so it replaces the subscription
+    check_env(env)
+    return env
+
+
+def check_env(env):
+    for k, v in env.items():
+        if "\n" in v or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            raise NightshiftError("Environment variable %s cannot be passed to the sandbox (bad name or multi-line value)" % k)
+
+
 def collect_env(agent_kind, extra, cfg):
     """Environment for the sandbox: saved values, auto-forwarded agent credentials, --env flags."""
     env = {}
@@ -679,16 +737,7 @@ def collect_env(agent_kind, extra, cfg):
     for key in AGENT_ENV.get(agent_kind, []):
         if os.environ.get(key):
             env[key] = os.environ[key]
-    for item in extra or []:
-        if "=" in item:
-            k, v = item.split("=", 1)
-            env[k] = v
-        elif item in os.environ:
-            env[item] = os.environ[item]
-        elif item in saved:
-            pass
-        else:
-            raise NightshiftError("--env %s: that variable is not set in your shell" % item)
+    env.update(read_env_flags(extra, saved))
     slack = cfg.get("slack") or {}
     for cfg_key, env_key in (("webhook", "NIGHTSHIFT_SLACK_WEBHOOK"), ("bot_token", "NIGHTSHIFT_SLACK_BOT_TOKEN"),
                              ("channel", "NIGHTSHIFT_SLACK_CHANNEL")):
@@ -698,14 +747,19 @@ def collect_env(agent_kind, extra, cfg):
     for key in ("NIGHTSHIFT_WEBHOOK", "NIGHTSHIFT_SLACK_API"):
         if os.environ.get(key):
             env.setdefault(key, os.environ[key])
-    for k, v in env.items():
-        if "\n" in v or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
-            raise NightshiftError("Environment variable %s cannot be passed to the sandbox (bad name or multi-line value)" % k)
+    check_env(env)
     required = AGENT_REQUIRED.get(agent_kind)
     if required and not any(env.get(k) for k in required[0]):
         raise NightshiftError("No credentials found for the '%s' agent. %s\n"
-                              "You can also save it once in %s as KEY=VALUE." % (agent_kind, required[1], home() / "env"))
+                              "%s is also read, as KEY=VALUE lines." % (agent_kind, required[1], home() / "env"))
     return env
+
+
+def claude_login(env):
+    """What pays for a Claude Code shift with this environment, in words."""
+    if env.get(CLAUDE_TOKEN):
+        return "your Claude subscription"
+    return "%s (billed per use, not your subscription)" % next(k for k in CLAUDE_BILLED if env.get(k))
 
 
 def dockerfile_hash(text):
@@ -717,8 +771,11 @@ def dockerfile_hash(text):
 def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=None, max_cost=None, agent="claude",
            agent_cmd=None, model=None, image=None, setup=None, protect=(), env=(), docker_args=(), gpus=None,
            cpu=None, memory=None, storage=None, pod_patch=None,
-           repo_dir=".", no_repo=False, iteration_timeout="45m", extra_spec=None, say=print):
-    """Start a shift. Returns the registry record."""
+           repo_dir=".", no_repo=False, iteration_timeout="45m", extra_spec=None, manifest_secret=None, say=print):
+    """Start a shift. Returns the registry record.
+
+    With `manifest_secret` nothing is started or contacted: the result is the text of a manifest that
+    starts the shift when the user submits it, with the credentials in the cluster's Secret of that name."""
     cfg = load_config()
     goal = (goal or "").strip()
     if not goal:
@@ -726,11 +783,18 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
     kind = "custom" if agent_cmd else agent
     if kind not in AGENT_ENV:
         raise NightshiftError("Unknown agent '%s'. Choose from: claude, codex, gemini, or use --agent-cmd." % agent)
-    sandbox_env = collect_env(kind, env, cfg)
+    if manifest_secret and not machine.has_manifest:
+        raise NightshiftError("--manifest needs a cluster: pass --on CLUSTER (see `nightshift cluster add`).")
+    if manifest_secret and env:
+        raise NightshiftError("A manifest contains no credentials or other variables: put them into the Secret %s." % manifest_secret)
+    sandbox_env = {} if manifest_secret else collect_env(kind, env, cfg)
     run_id = make_run_id(goal)
     opts = {k: v for k, v in (("cpu", cpu), ("memory", memory), ("gpus", gpus), ("storage", storage),
                               ("docker_args", list(docker_args or [])), ("pod_patch", pod_patch)) if v}
-    machine.prepare(opts, say)
+    if not manifest_secret:
+        machine.prepare(opts, say)
+        if kind == "claude":
+            say("Claude Code uses %s" % claude_login(sandbox_env))
 
     repo = None if no_repo else find_repo(repo_dir)
     spec = {
@@ -769,6 +833,8 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
             add_bytes("runner.py", (PKG / "sandbox" / "runner.py").read_bytes())
             if pack:
                 tar.add(str(tmp / "repo.bundle"), arcname="repo.bundle")
+        if manifest_secret:
+            return machine.manifest(run_id, archive, {"name": manifest_secret, "optional": kind == "custom"}, tag, opts)
         machine.start(run_id, archive, sandbox_env, tag, opts, say)
 
     record = {"id": run_id, "machine": machine.name, "goal": goal, "created_at": time.time(), "image": tag,
@@ -817,6 +883,9 @@ def find_run(prefix=None):
     reg = registry_all()
     if prefix is None:
         if not reg:
+            runs = list_runs()[0]  # submitted with kubectl, or by a teammate
+            if runs:
+                return get_machine(runs[0]["machine"]), runs[0]["id"]
             raise NightshiftError("No shifts yet. Start one with `nightshift run`.")
         rid = max(reg, key=lambda r: reg[r].get("created_at", 0))
         return get_machine(reg[rid]["machine"]), rid

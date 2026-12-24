@@ -1,6 +1,7 @@
-"""A complete shift in a real sandbox, driven through the CLI. Enable with NIGHTSHIFT_E2E=1.
+"""Complete shifts in a real sandbox, driven through the CLI. Enable with NIGHTSHIFT_E2E=1.
 By default the sandbox is Docker on this computer. With NIGHTSHIFT_E2E_CONTEXT=<kube context>
-it is a pod in that cluster (CI uses a kind cluster)."""
+it is a pod in that cluster (CI uses kind clusters), and what only a real cluster can show is
+tested too. The cluster tests work in namespaces of their own and delete them."""
 import json
 import os
 import subprocess
@@ -13,44 +14,188 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 IMAGE = os.environ.get("NIGHTSHIFT_E2E_IMAGE", "python:3.12")
 CONTEXT = os.environ.get("NIGHTSHIFT_E2E_CONTEXT")
+ENDED = ("succeeded", "failed", "stalled", "out_of_budget", "blocked", "stopped", "lost")
 
 
-@unittest.skipUnless(os.environ.get("NIGHTSHIFT_E2E"), "set NIGHTSHIFT_E2E=1 to run (needs Docker)")
-class DemoShift(unittest.TestCase):
+class E2ECase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.env = dict(os.environ, NIGHTSHIFT_HOME=self.home, PYTHONPATH=str(REPO), NO_COLOR="1")
+
     def cli(self, *args, cwd=None):
-        env = dict(os.environ, NIGHTSHIFT_HOME=self.home, PYTHONPATH=str(REPO), NO_COLOR="1")
-        proc = subprocess.run([sys.executable, "-m", "nightshift"] + list(args), env=env, cwd=cwd,
+        proc = subprocess.run([sys.executable, "-m", "nightshift"] + list(args), env=self.env, cwd=cwd,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         out = proc.stdout.decode()
         self.assertEqual(proc.returncode, 0, out)
         return out
 
+    def wait_until(self, what, test, timeout=600):
+        deadline = time.time() + timeout
+        while True:
+            value = test()
+            if value:
+                return value
+            self.assertLess(time.time(), deadline, "timed out waiting for " + what)
+            time.sleep(3)
+
+    def status(self, *rid):
+        return json.loads(self.cli("status", "--json", *rid))
+
+    def wait_ended(self, *rid):
+        def ended():
+            st = self.status(*rid)
+            return st if st["status"] in ENDED else None
+        return self.wait_until("the shift to end", ended)
+
+    def demo_round_trip(self, on):
+        """Start the demo shift, wait for it, and bring its result home."""
+        out = self.cli("demo", "--on", on, "--image", IMAGE)
+        repo = [l.split(":", 1)[1].strip() for l in out.splitlines() if "Demo repository" in l][0]
+        # as a person would: follow to the end, then ask at once, while the sandbox is still going away
+        self.assertIn("succeeded  all checks pass", self.cli("logs", "-f"))
+        st = self.status()
+        self.assertEqual(st["status"], "succeeded", self.cli("logs"))
+        self.assertEqual(st["iteration"], 3)
+        report = Path(self.cli("report").strip())
+        self.assertIn("Goal achieved", report.read_text())
+        self.assertIn("Report written", self.cli("logs", "-f"))  # returns: the shift has ended
+        self.assertIn("Fetched 3 commit(s)", self.cli("pull", cwd=repo))
+        subprocess.run(["git", "merge", "-q", st["branch"]], cwd=repo, check=True)
+        subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q"], cwd=repo, check=True)
+        self.cli("rm", st["id"])
+        self.assertEqual(json.loads(self.cli("ls", "--on", on, "--json")), [])
+
+
+@unittest.skipUnless(os.environ.get("NIGHTSHIFT_E2E") and not CONTEXT, "set NIGHTSHIFT_E2E=1 to run (needs Docker)")
+class DockerShift(E2ECase):
     def test_demo_shift_end_to_end(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self.home = tmp
-            on = "local"
-            if CONTEXT:
-                on = "e2e"
-                self.cli("cluster", "add", on, "--context", CONTEXT, "--namespace", "nightshift-e2e", "--create-namespace",
-                         "--cpu", "1", "--memory", "1g", "--storage", "1g")
-            out = self.cli("demo", "--on", on, "--image", IMAGE)
-            repo = [l.split(":", 1)[1].strip() for l in out.splitlines() if "Demo repository" in l][0]
-            deadline = time.time() + 600
-            while True:
-                st = json.loads(self.cli("status", "--json"))
-                if st["status"] in ("succeeded", "failed", "stalled", "out_of_budget", "lost"):
-                    break
-                self.assertLess(time.time(), deadline, "shift did not finish in time")
-                time.sleep(3)
-            self.assertEqual(st["status"], "succeeded", self.cli("logs"))
-            self.assertEqual(st["iteration"], 3)
-            report = Path(self.cli("report").strip())
-            self.assertIn("Goal achieved", report.read_text())
-            self.assertIn("Fetched 3 commit(s)", self.cli("pull", cwd=repo))
-            subprocess.run(["git", "merge", "-q", st["branch"]], cwd=repo, check=True)
-            subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q"], cwd=repo, check=True)
-            self.cli("rm", st["id"])
-            self.assertEqual(json.loads(self.cli("ls", "--json")), [])
+        self.demo_round_trip("local")
+
+
+@unittest.skipUnless(os.environ.get("NIGHTSHIFT_E2E") and CONTEXT, "set NIGHTSHIFT_E2E=1 and NIGHTSHIFT_E2E_CONTEXT to run")
+class ClusterShift(E2ECase):
+    NAMESPACE = "nightshift-e2e"
+    TEAM = "nightshift-e2e-team"
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(["kubectl", "--context", CONTEXT, "delete", "namespace", cls.NAMESPACE, cls.TEAM, "--ignore-not-found"],
+                       stdout=subprocess.DEVNULL)
+
+    def kubectl(self, *args, stdin=None):
+        proc = subprocess.run(["kubectl", "--context", CONTEXT] + list(args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        return proc.stdout.decode()
+
+    def add_cluster(self):
+        self.cli("cluster", "add", "e2e", "--context", CONTEXT, "--namespace", self.NAMESPACE, "--create-namespace",
+                 "--cpu", "0.5", "--memory", "512m", "--storage", "1g", "--image", IMAGE)
+
+    def run_agent(self, goal, script, *options):
+        """A shift without a repository whose agent is a shell script. Done when done.txt exists."""
+        rec = self.cli("run", "--json", "--no-repo", "--goal", goal, "--agent-cmd", script, "-d", "test -f done.txt",
+                       "--budget", "15m", *options)
+        rid = json.loads(rec[rec.index("{"):])["id"]
+        self.addCleanup(lambda: self.cli("rm", rid))
+        return rid
+
+    def shift_pod(self, rid):
+        return self.kubectl("-n", self.NAMESPACE, "get", "pods", "-l", "nightshift.run=%s,nightshift.role=shift" % rid,
+                            "--field-selector", "status.phase=Running", "-o", "name").strip().split("/")[-1]
+
+    def test_demo_shift_end_to_end(self):
+        self.add_cluster()
+        self.demo_round_trip("e2e")
+
+    def test_a_shift_submitted_with_kubectl(self):
+        self.add_cluster()
+        proc = subprocess.run([sys.executable, "-m", "nightshift", "demo", "--on", "e2e", "--image", IMAGE, "--manifest"], env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        repo = [l.split(":", 1)[1].strip() for l in proc.stderr.decode().splitlines() if "Demo repository" in l][0]
+        self.kubectl("create", "-f", "-", stdin=proc.stdout)
+        st = self.wait_ended()                              # nightshift finds it although it did not start it
+        self.assertEqual((st["status"], st["iteration"]), ("succeeded", 3))
+        self.assertIn("Goal achieved", Path(self.cli("report").strip()).read_text())
+        self.assertIn(" commit(s)", self.cli("pull", st["id"], cwd=repo))
+        self.assertTrue(self.kubectl("-n", self.NAMESPACE, "logs", "job/nightshift-" + st["id"]).count("Found it"))
+        self.cli("rm", st["id"])
+        self.assertEqual(self.kubectl("-n", self.NAMESPACE, "get", "configmaps", "-l", "nightshift.run", "-o", "name").strip(), "")
+
+    def test_a_drained_node_does_not_end_the_shift(self):
+        self.add_cluster()
+        rid = self.run_agent("Survive", '[ "$NIGHTSHIFT_SESSION" = 1 ] && { echo half > half.txt; sleep 600; }; cp half.txt done.txt')
+        self.wait_until("session 1", lambda: self.status(rid).get("iteration"))
+        time.sleep(2)
+        pod = self.shift_pod(rid)
+        eviction = {"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": pod, "namespace": self.NAMESPACE}}
+        self.kubectl("create", "--raw", "/api/v1/namespaces/%s/pods/%s/eviction" % (self.NAMESPACE, pod), "-f", "-",
+                     stdin=json.dumps(eviction).encode())
+        st = self.wait_ended(rid)
+        self.assertEqual((st["status"], st["iteration"], st["iterations"][0]["status"]), ("succeeded", 2, "interrupted"))
+
+    def test_running_out_of_memory_is_reported_and_a_bigger_resume_finishes(self):
+        self.add_cluster()
+        eat = "python3 -c \"x = bytearray(700 * 2**20); x[::4096] = b'1' * len(x[::4096]); open('done.txt', 'w')\""
+        rid = self.run_agent("Need memory", eat)
+        # where the kernel kills only the process the runner lives on; elsewhere it takes the whole pod, several times
+        st = self.wait_ended(rid)
+        self.assertEqual(st["status"], "failed", st)
+        self.assertIn("ran out of memory", st["reason"])
+        self.assertIn("ran out of memory", Path(self.cli("report", rid).strip()).read_text())
+        self.cli("resume", rid, "--memory", "1500m", "-b", "10m")
+        self.assertEqual(self.wait_ended(rid)["status"], "succeeded")
+
+    def test_credentials_stay_in_the_secret_and_can_be_replaced(self):
+        self.add_cluster()
+        script = 'case "$TOKEN" in renewed-*) touch done.txt;; *) touch "try-$NIGHTSHIFT_SESSION";; esac'
+        rid = self.run_agent("Use the token", script, "--max-sessions", "1", "-e", "TOKEN=expired-4711")
+        self.assertEqual(self.wait_ended(rid)["status"], "out_of_budget")
+        secret = json.loads(self.kubectl("-n", self.NAMESPACE, "get", "secret", "nightshift-" + rid, "-o", "json"))
+        self.assertIn("TOKEN", secret["data"])
+        self.assertNotIn("expired-4711", json.dumps(secret["metadata"]))
+        argv = [sys.executable, "-c", "from nightshift import core; m, r = core.find_run(%r); "
+                "print(m.sh(r, 'ls /workspace; env')[1])" % rid]
+        seen = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, check=True).stdout.decode()
+        self.assertIn("try-1", seen)                       # the workspace is where `nightshift shell` opens
+        self.assertNotIn("expired-4711", seen)             # the pod that only reads files gets no credentials
+        self.cli("resume", rid, "-e", "TOKEN=renewed-4711", "-b", "5m")
+        self.assertEqual(self.wait_ended(rid)["status"], "succeeded")
+
+    def test_a_namespace_that_forbids_the_sandbox_is_an_error_at_once(self):
+        self.add_cluster()
+        self.kubectl("label", "--overwrite", "namespace", self.NAMESPACE, "pod-security.kubernetes.io/enforce=restricted")
+        try:
+            proc = subprocess.run([sys.executable, "-m", "nightshift", "run", "--no-repo", "--goal", "x", "--agent-cmd", "true"],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("violates PodSecurity", proc.stdout.decode())
+            self.assertEqual(json.loads(self.cli("ls", "--on", "e2e", "--json")), [])
+        finally:
+            self.kubectl("label", "namespace", self.NAMESPACE, "pod-security.kubernetes.io/enforce-")
+
+    def test_a_team_member_needs_only_the_documented_role(self):
+        manifest = (REPO / "docs" / "kubernetes-namespace.yaml").read_text()
+        manifest = manifest.replace("namespace: nightshift\n", "namespace: %s\n" % self.TEAM).replace(
+            "kind: Namespace\nmetadata:\n  name: nightshift\n", "kind: Namespace\nmetadata:\n  name: %s\n" % self.TEAM).replace(
+            "  - kind: Group              # change this to your team's group or users\n    name: nightshift-users\n"
+            "    apiGroup: rbac.authorization.k8s.io\n", "  - {kind: ServiceAccount, name: member, namespace: %s}\n" % self.TEAM)
+        self.assertIn("ServiceAccount", manifest)
+        self.kubectl("apply", "-f", "-", stdin=manifest.encode())
+        self.kubectl("-n", self.TEAM, "create", "serviceaccount", "member")
+        config = json.loads(self.kubectl("config", "view", "--raw", "--minify", "-o", "json"))
+        config["users"] = [{"name": "member", "user": {"token": self.kubectl("-n", self.TEAM, "create", "token", "member").strip()}}]
+        config["contexts"] = [{"name": "member", "context": {"cluster": config["clusters"][0]["name"], "user": "member"}}]
+        config["current-context"] = "member"
+        path = Path(self.home) / "kubeconfig"
+        path.write_text(json.dumps(config))
+        self.env["KUBECONFIG"] = str(path)
+        out = self.cli("cluster", "add", "team", "--context", "member", "--namespace", self.TEAM,
+                       "--cpu", "0.5", "--memory", "512m", "--storage", "1g")
+        self.assertNotIn("may not", out)
+        self.demo_round_trip("team")
 
 
 if __name__ == "__main__":

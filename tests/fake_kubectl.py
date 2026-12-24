@@ -6,7 +6,9 @@ It implements just the calls nightshift/kube.py makes. A Job's pod is a local pr
 runner runs under it. It tests nightshift's logic, not Kubernetes: the CI job that runs
 tests/test_e2e.py on a kind cluster does that.
 
-Knobs, as files in $FAKE_KUBE_DIR:  hold-pods   new shift pods stay Pending (no node yet)
+Knobs, as files in $FAKE_KUBE_DIR:
+  hold-pods     new shift pods stay Pending (no node yet)
+  refuse-pods   a policy or quota forbids new pods; the file holds the message
 """
 import fcntl
 import json
@@ -81,6 +83,8 @@ def start_pod(db, job):
 
 def reconcile(db):
     """The Job controller: an unfinished Job without a live pod gets a new one (at most 4 in total)."""
+    if (ROOT / "refuse-pods").exists():
+        return db
     for job in [o for o in db.values() if o["kind"] == "Job" and not o["status"].get("conditions")]:
         pods = [o for o in db.values() if o["kind"] == "Pod" and o.get("_job") == job["metadata"]["name"]]
         if not any(p["status"]["phase"] in ("Running", "Pending", "Succeeded") for p in pods):
@@ -117,7 +121,7 @@ def delete(db, key):
         shutil.rmtree(str(vol(obj["metadata"]["name"])), ignore_errors=True)
 
 
-KINDS = {"pvc": "PersistentVolumeClaim", "jobs": "Job", "job": "Job", "pods": "Pod", "pod": "Pod", "secret": "Secret"}
+KINDS = {"pvc": "PersistentVolumeClaim", "jobs": "Job", "job": "Job", "pods": "Pod", "pod": "Pod", "secret": "Secret", "configmap": "ConfigMap"}
 
 
 def selected(db, kinds, selector):
@@ -169,20 +173,30 @@ def main(argv):
             print("fake-context")
         elif verb == "get" and args[1] == "namespace":
             return 0
+        elif verb == "get" and args[1] == "events":
+            refuse = ROOT / "refuse-pods"
+            print(json.dumps({"items": [{"message": "Error creating: " + refuse.read_text()}] if refuse.exists() else []}))
         elif verb == "get" and args[1] == "nodes":
             print(json.dumps({"items": []}))
         elif verb == "get":
             kinds = {KINDS[k] for k in args[1].split(",")}
             print(json.dumps({"items": [public(o) for _, o in selected(db, kinds, opt("-l"))]}))
-        elif verb == "apply":
-            for obj in json.loads(sys.stdin.read())["items"]:
+        elif verb == "create":
+            for obj in [json.loads(doc) for doc in sys.stdin.read().split("\n---\n")]:
                 key = "%s/%s" % (obj["kind"], obj["metadata"]["name"])
-                fresh = key not in db
+                if obj["kind"] == "Pod" and (ROOT / "refuse-pods").exists():
+                    sys.stderr.write("Error from server (Forbidden): " + (ROOT / "refuse-pods").read_text())
+                    return 1
+                if key in db:
+                    sys.stderr.write("Error from server (AlreadyExists): %s already exists\n" % key)
+                    return 1
+                if "--dry-run=server" in args:
+                    continue
                 obj.setdefault("status", {})
                 db[key] = obj
-                if obj["kind"] == "Job" and fresh:
+                if obj["kind"] == "Job":
                     reconcile(db)
-                elif obj["kind"] == "Pod" and fresh:
+                elif obj["kind"] == "Pod":
                     obj["status"] = {"phase": "Running"}
                     obj["metadata"]["creationTimestamp"] = "2026-01-01T00:00:00Z"
         elif verb == "delete":
@@ -206,7 +220,9 @@ def main(argv):
                     k, v = a.split("=", 1)
                     ann[k] = v
         elif verb == "patch":
-            (ROOT / "patches.log").open("a").write(json.dumps(args) + "\n")
+            obj = db["%s/%s" % (KINDS[args[1]], args[2])]
+            if "--patch-file=/dev/stdin" in args:
+                obj.setdefault("stringData", {}).update(json.loads(sys.stdin.read())["stringData"])
         elif verb == "wait":
             target = [a for a in args[1:] if "/" in a and not a.startswith("-")][0]
             if target.startswith("job/"):
