@@ -310,6 +310,7 @@ nightshift status "$id" --json
 | Option | Default | |
 |---|---|---|
 | `-g, --goal TEXT` / `-f, --goal-file FILE` | | The goal. A Markdown file works well for long briefs. |
+| `-i, --issue REF` | | Work on a GitHub issue (`12`, `owner/repo#12`, URL) or a Linear issue (`ENG-123`, URL). A goal given as well adds instructions. See [the guide](docs/how-to-use.md#work-on-a-github-or-linear-issue). |
 | `-d, --done-when CMD` | | Command that must exit 0 (repeatable). |
 | `-c, --criteria TEXT` | | Plain-word criterion for the reviewer (repeatable). |
 | `--protect PATH` | | Path the agent may not modify (repeatable). |

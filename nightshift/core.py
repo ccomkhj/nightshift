@@ -170,9 +170,9 @@ def parse_cpu(text):
 # machines
 # ----------------------------------------------------------------------------
 
-def run_argv(argv, stdin=None, timeout=180, text=True, where="the machine"):
+def run_argv(argv, stdin=None, timeout=180, text=True, where="the machine", cwd=None):
     """Run a command. `stdin` may be bytes or an open file. Returns (returncode, stdout, stderr)."""
-    kwargs = {}
+    kwargs = {"cwd": cwd}
     if isinstance(stdin, (bytes, bytearray)):
         kwargs["input"] = bytes(stdin)
     else:
@@ -779,7 +779,7 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
     cfg = load_config()
     goal = (goal or "").strip()
     if not goal:
-        raise NightshiftError("A goal is required (--goal or --goal-file).")
+        raise NightshiftError("A goal is required (--goal, --goal-file or --issue).")
     kind = "custom" if agent_cmd else agent
     if kind not in AGENT_ENV:
         raise NightshiftError("Unknown agent '%s'. Choose from: claude, codex, gemini, or use --agent-cmd." % agent)

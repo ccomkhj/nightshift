@@ -26,6 +26,7 @@ Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your 
 | `nightshift/sandbox/Dockerfile` | The default sandbox image. |
 | `nightshift/core.py` | The `Machine` contract, its SSH/Docker backend, launching, listing, pull. |
 | `nightshift/login.py` | `nightshift login`: a token for the Claude subscription, through `claude setup-token`. |
+| `nightshift/issue.py` | `--issue`: a goal from a GitHub or Linear issue. A new tracker is a new case in `fetch()`. |
 | `nightshift/kube.py` | The Kubernetes backend: a shift is a PVC, a Secret and a Job, driven through `kubectl`. |
 | `tests/fake_kubectl.py` | A stand-in for `kubectl` whose pods are local processes, so the fast tests run whole shifts through `kube.py`. |
 | `nightshift/cli.py` | The command line. |

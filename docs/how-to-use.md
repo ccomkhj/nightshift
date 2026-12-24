@@ -23,7 +23,9 @@ Then tell nightshift where to run. Pick **one**:
 | A machine you can SSH into | `nightshift machine add big ubuntu@my-host` |
 | Docker on your computer | nothing to do: use `--on local` instead of `--on big` below |
 
-`kubectl config get-contexts` lists the names for `--context`. `big` is a name you choose.
+`kubectl config get-contexts` lists the names for `--context`. `big` is a name you choose. If
+`kubectl --context my-cluster get storageclass` marks none as `(default)`, which is common on EKS, add
+`--storage-class NAME` with one from that list, e.g. `gp2`.
 
 ## 2. Check that it works (one minute)
 
@@ -91,6 +93,95 @@ nightshift status --watch
 
 Always pass `--context`, so that the shift does not land in whatever cluster you used last. Make a new file
 for every run.
+
+## Work on a GitHub or Linear issue
+
+```bash
+nightshift run --issue 12 --done-when "make test" --on big          # GitHub, in the repository you are in
+nightshift run --issue ENG-123 --done-when "make test" --on big     # Linear
+nightshift run --issue ENG-123 "Only do step 1" --done-when "make test"
+```
+
+`owner/repo#12` and the address of the issue work too. Words you add win over the issue.
+
+Your computer reads the issue and sends its text as the goal. The sandbox gets no key and no access to GitHub
+or Linear, so the shift cannot change the issue either.
+
+- **GitHub** needs [`gh`](https://cli.github.com), logged in.
+- **Linear** needs Claude Code on your computer to be connected to Linear: `claude mcp list` shows it.
+  It costs one small Claude call.
+- **Comments and images are not sent.** Add what matters in your own words.
+- **Read the issue first if a stranger could have written it.** The agent does what it says.
+
+## Give the shift access to AWS
+
+A shift gets no AWS access by default: your `~/.aws` and SSO login stay on your computer. On EKS, give it an
+IAM role. No key is stored, and the login renews itself through the night.
+
+**Once**, an admin creates the role and links it to a service account in the nightshift namespace. The
+cluster needs an [IAM OIDC provider](https://docs.aws.amazon.com/eks/latest/userguide/enable-iam-roles-for-service-accounts.html).
+`<POLICY_ARN>` is the policy that says what the agent may do.
+
+```bash
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+OIDC=$(aws eks describe-cluster --name my-cluster --query cluster.identity.oidc.issuer --output text | sed 's|https://||')
+
+cat > trust.json <<EOF
+{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRoleWithWebIdentity",
+  "Principal": {"Federated": "arn:aws:iam::${ACCOUNT}:oidc-provider/${OIDC}"},
+  "Condition": {"StringEquals": {"${OIDC}:sub": "system:serviceaccount:nightshift:nightshift-aws",
+                                 "${OIDC}:aud": "sts.amazonaws.com"}}}]}
+EOF
+aws iam create-role --role-name nightshift-aws --assume-role-policy-document file://trust.json
+aws iam attach-role-policy --role-name nightshift-aws --policy-arn <POLICY_ARN>
+
+kubectl --context my-cluster -n nightshift create serviceaccount nightshift-aws
+kubectl --context my-cluster -n nightshift annotate serviceaccount nightshift-aws \
+  "eks.amazonaws.com/role-arn=arn:aws:iam::${ACCOUNT}:role/nightshift-aws"
+```
+
+**For each run**, pass the service account with `--pod-patch`. It works with `--manifest` too.
+
+```bash
+echo '{"serviceAccountName": "nightshift-aws", "container": {"env": [{"name": "AWS_REGION", "value": "eu-central-1"}]}}' > aws.json
+nightshift run "..." --done-when "..." --on big --pod-patch aws.json --setup "pip install boto3"
+```
+
+To make sure that the shift has the role, add this check. It passes only if AWS answers with the role's name:
+
+```bash
+  --done-when "python3 -c 'import boto3; print(boto3.client(\"sts\").get_caller_identity())' | grep assumed-role/nightshift-aws/"
+```
+
+- **Give the role as little as possible.** The agent works unattended and can do everything the role allows.
+  Everyone who can start shifts in the namespace can use the role.
+- **The sandbox image has no `aws` command.** Install what you need with `--setup`, or use your own `--image`.
+  `--setup` runs only once per shift: after `resume` or the loss of a node, what it installed outside the
+  workspace is gone. For long runs, prefer the image.
+- **Private addresses are blocked** if your cluster enforces the NetworkPolicy in
+  [`kubernetes-namespace.yaml`](kubernetes-namespace.yaml). For an RDS database or a VPC endpoint, add an egress rule.
+- **Not on EKS?** Pass keys from your shell: `-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION`, and
+  `-e AWS_SESSION_TOKEN` if they are temporary. Temporary keys can expire during the night. With `--manifest`,
+  put them into the Secret instead.
+
+## Give the shift MCP servers
+
+MCP servers and plugins you set up on your computer do not travel with the shift. Claude in the sandbox reads
+the `.mcp.json` of your repository. Commit or `git add` it, with the name of the key instead of the key:
+
+```json
+{"mcpServers": {"tracker": {"type": "http", "url": "https://example.com/mcp",
+  "headers": {"Authorization": "Bearer ${TRACKER_API_KEY}"}}}}
+```
+
+```bash
+nightshift run "..." --done-when "..." --on big -e TRACKER_API_KEY
+```
+
+With `--manifest`, put the key into the Secret instead. `nightshift logs` shows every call as `mcp__tracker__...`.
+
+- **The server must accept a key or token.** Nobody is there at night to log in with a browser.
+- **The agent can do everything the key allows.** Use a read-only key if it only has to read.
 
 ## Write a goal that works overnight
 

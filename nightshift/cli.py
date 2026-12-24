@@ -12,7 +12,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-from . import __version__, core
+from . import __version__, core, issue
 from .core import NightshiftError, fmt_dur
 
 COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
@@ -218,13 +218,19 @@ def cmd_run(args):
     goal = " ".join(args.goal_words) if args.goal_words else args.goal
     if args.goal_file:
         goal = Path(args.goal_file).read_text()
-    if not goal:
+    if not goal and not args.issue:
         raise NightshiftError('Give the agent a goal:  nightshift run --goal "Make the test suite pass" --done-when "pytest -q"')
     machine = core.get_machine(args.on)
     if args.manifest and (args.json or args.follow):
         raise NightshiftError("--manifest starts nothing: it cannot be combined with --json or --follow.")
     with contextlib.redirect_stdout(sys.stderr if args.json or args.manifest else sys.stdout):
         print(bold("\n  nightshift") + dim("  starting a shift on %s\n" % machine.name))
+        if args.issue:
+            found = issue.fetch(args.issue, args.repo)
+            goal = issue.goal(found, goal)
+            ok("Read %s" % found["url"])
+            if found["comments"]:
+                print(yellow("  ! Its comments are not sent (%d). Add what matters in your own words." % found["comments"]))
         record = core.launch(
             machine, goal, checks=args.done_when, criteria=args.criteria, budget=args.budget,
             max_iterations=args.max_sessions, max_cost=args.max_cost, agent=args.agent, agent_cmd=args.agent_cmd,
@@ -549,6 +555,8 @@ quick start:
     r.add_argument("goal_words", nargs="*", metavar="GOAL", help="the goal (or use --goal / --goal-file)")
     r.add_argument("-g", "--goal")
     r.add_argument("-f", "--goal-file", help="read the goal from a file (Markdown is fine)")
+    r.add_argument("-i", "--issue", metavar="REF",
+                   help="work on a GitHub issue (12, owner/repo#12, URL) or a Linear issue (ENG-123, URL); a goal adds instructions to it")
     r.add_argument("-d", "--done-when", action="append", default=[], metavar="CMD",
                    help="a command that must exit 0 for the goal to count as done (repeatable)")
     r.add_argument("-c", "--criteria", action="append", default=[], metavar="TEXT",

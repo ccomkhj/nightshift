@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from nightshift import core, server
+from nightshift import core, issue, server
 from nightshift.cli import build_parser
 
 REPO = Path(__file__).resolve().parent.parent
@@ -80,6 +80,65 @@ class CoreCase(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(run("--token-stdin", input=b"sk-ant-api03-an-api-key\n").returncode, 1)
         self.assertEqual(run("--token-stdin", input=token.encode() + b"\n").returncode, 0)
+
+    def fake_command(self, name, body):
+        """Put a Python script called `name` first in PATH. It saves its arguments, stdin and directory in calls.json."""
+        folder = Path(self.tmp.name) / "bin"
+        folder.mkdir(exist_ok=True)
+        calls = Path(self.tmp.name) / "calls.json"
+        (folder / name).write_text("#!%s\nimport json, os, sys\njson.dump([sys.argv[1:], sys.stdin.read(), os.getcwd()], open(%r, 'w'))\n%s\n"
+                                   % (sys.executable, str(calls), body))
+        (folder / name).chmod(0o755)
+        os.environ["PATH"] = str(folder) + os.pathsep + self._env["PATH"]
+        return lambda: json.loads(calls.read_text())
+
+    def test_a_github_issue_is_read_with_gh(self):
+        data = {"number": 12, "title": "Crash on empty input", "body": "Steps:\r\n1. run", "url": "https://github.com/o/r/issues/12", "comments": [{}, {}]}
+        calls = self.fake_command("gh", "print(%r)" % json.dumps(data))
+        for ref, want in (("12", ["12"]), ("#12", ["12"]), ("o/r#12", ["12", "-R", "o/r"]), (data["url"], [data["url"]])):
+            found = issue.fetch(ref, self.tmp.name)
+            args, _, cwd = calls()
+            self.assertEqual(args[:-2], ["issue", "view"] + want)
+            self.assertEqual(os.path.realpath(cwd), os.path.realpath(self.tmp.name))   # a bare number means the repository that is sent
+        self.assertEqual((found["name"], found["comments"]), ("Issue #12", 2))
+        text = issue.goal(found, "Only step 1")
+        self.assertTrue(text.startswith("Issue #12: Crash on empty input\n\nSteps:\n1. run\n"), text)
+        self.assertTrue(text.endswith("they win:\nOnly step 1"), text)
+        self.fake_command("gh", "print(%r)" % json.dumps(dict(data, url="https://github.com/o/r/pull/12")))
+        with self.assertRaisesRegex(core.NightshiftError, "is a pull request"):
+            issue.fetch("12")
+        self.fake_command("gh", "sys.exit('no such issue')")
+        with self.assertRaisesRegex(core.NightshiftError, "no such issue"):
+            issue.fetch("12")
+
+    def test_a_linear_issue_is_what_the_tool_returned_not_what_the_model_says(self):
+        entity = {"identifier": "ENG-7", "title": "T", "description": "The real text", "url": "https://linear.app/x/issue/ENG-7", "comments": [{"id": "1"}]}
+        answer = lambda e: {"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"type": "text", "text": json.dumps({"entities": [e]})}]}]}}
+        events = [{"type": "user", "message": {"content": "hi"}}, answer(entity), {"type": "result", "result": "ENG-7 says something else"}]
+        show = lambda events: "print(%r)" % "\n".join(map(json.dumps, events))
+        calls = self.fake_command("claude", show(events))
+        for ref in ("ENG-7", "eng-7", "https://linear.app/x/issue/ENG-7/some-title"):
+            self.assertEqual(issue.fetch(ref)["body"], "The real text")
+        args, prompt, _ = calls()
+        self.assertIn('"id": "ENG-7"', prompt)
+        self.assertEqual(args[args.index("--tools") + 1], "ToolSearch")   # Claude may read Linear and nothing else
+        self.assertEqual(args[args.index("--allowedTools") + 1:], ["ToolSearch"] + issue.LINEAR_TOOLS)
+        none = {"type": "user", "message": {"content": [{"type": "tool_result", "content": '{"entities": []}'}]}}
+        for events, why in (([answer(dict(entity, identifier="ENG-8"))], "no issue ENG-7"), ([none], "no issue ENG-7"), ([], "no Linear tool")):
+            self.fake_command("claude", show(events + [{"type": "result", "result": "no Linear tool"}]))
+            with self.assertRaisesRegex(core.NightshiftError, why):
+                issue.fetch("ENG-7")
+
+    def test_an_error_of_the_linear_tool_is_shown(self):
+        events = [{"type": "user", "message": {"content": [{"type": "tool_result", "content": "Entity not found", "is_error": True}]}}, {"type": "result", "result": "ok"}]
+        self.fake_command("claude", "print(%r)" % "\n".join(map(json.dumps, events)))
+        with self.assertRaisesRegex(core.NightshiftError, "Entity not found"):
+            issue.fetch("ENG-7")
+
+    def test_what_is_not_an_issue_is_refused(self):
+        for bad in ("", "fix the tests", "o/r", "o/r12", "https://github.com/o/r/pull/3", "https://example.com/ENG-7"):
+            with self.subTest(ref=bad), self.assertRaisesRegex(core.NightshiftError, "is not an issue"):
+                issue.fetch(bad)
 
     def test_env_collection(self):
         os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "sk-test"
