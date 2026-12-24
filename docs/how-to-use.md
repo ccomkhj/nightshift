@@ -94,23 +94,30 @@ nightshift status --watch
 Always pass `--context`, so that the shift does not land in whatever cluster you used last. Make a new file
 for every run.
 
-## Work on a GitHub or Linear issue
+## Work on a spec or an issue
+
+Pass it instead of the text, or together with it, in any mix:
 
 ```bash
-nightshift run --issue 12 --done-when "make test" --on big          # GitHub, in the repository you are in
-nightshift run --issue ENG-123 --done-when "make test" --on big     # Linear
-nightshift run --issue ENG-123 "Only do step 1" --done-when "make test"
+nightshift run spec.md --done-when "make test"                            # a file
+nightshift run ENG-123 --done-when "make test"                            # a Linear issue
+nightshift run 12 --done-when "make test"                                 # a GitHub issue of the repository you are in
+nightshift run ENG-123 docs/api.md "Only do step 1" --done-when "make test"
 ```
 
-`owner/repo#12` and the address of the issue work too. Words you add win over the issue.
+The address of a GitHub issue, a Linear issue or a Linear document works too, and so does `owner/repo#12`.
 
-Your computer reads the issue and sends its text as the goal. The sandbox gets no key and no access to GitHub
-or Linear, so the shift cannot change the issue either.
+- **Text needs a space in it.** Anything without one must be a file or an issue. If it is neither, nothing starts.
+- **Text wins** where it differs from the files and issues.
+- **An issue named inside a text is not read.** Write `nightshift run ENG-123`, not `"Implement ENG-123"`.
+
+Your computer reads the issue and sends its text. The sandbox gets no key and no access to GitHub or Linear, so
+the shift cannot change the issue either.
 
 - **GitHub** needs [`gh`](https://cli.github.com), logged in.
 - **Linear** needs Claude Code on your computer to be connected to Linear: `claude mcp list` shows it.
   It costs one small Claude call.
-- **Comments and images are not sent.** Add what matters in your own words.
+- **Comments, images and attached files are not sent.** Save an attached file on your computer and pass it as well.
 - **Read the issue first if a stranger could have written it.** The agent does what it says.
 
 ## Give the shift access to AWS
@@ -189,7 +196,7 @@ With `--manifest`, put the key into the Secret instead. `nightshift logs` shows 
 - **No command for it?** Say it in words: `--criteria "The README explains every option"`. A second Claude
   session checks it and must give evidence.
 - **Say what must not change:** "Keep the public API unchanged."
-- **Long brief?** Put it in a file: `nightshift run --goal-file brief.md`.
+- **Long brief?** Put it in a file: `nightshift run brief.md`.
 - **Commit or `git add` first.** New files that git does not know are not sent.
 
 ## When something goes wrong

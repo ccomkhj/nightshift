@@ -12,7 +12,8 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-from . import __version__, core, issue
+from . import __version__, core
+from . import goal as goals
 from .core import NightshiftError, fmt_dur
 
 COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
@@ -78,7 +79,7 @@ def register(cfg, machine, make_default):
         cfg["default_machine"] = machine.name
     core.save_config(cfg)
     print("\n%s registered%s." % (bold(machine.name), " (default)" if cfg["default_machine"] == machine.name else ""))
-    print("Start a shift:  " + bold('nightshift run --goal "..." --done-when "<command that must pass>"'))
+    print("Start a shift:  " + bold('nightshift run "..." --done-when "<command that must pass>"'))
 
 
 def check_name(name):
@@ -212,25 +213,23 @@ def cmd_login(args):
     print("\n  Try it:  " + bold("nightshift demo --agent claude") + dim("   (add --on CLUSTER)") + "\n")
 
 
+def say_source(line, warning=None):
+    ok(line)
+    if warning:
+        print(yellow("  ! " + warning))
+
+
 def cmd_run(args):
     if args.json and args.follow:
         raise NightshiftError("--json and --follow cannot be combined: follow the log with `nightshift logs -f ID`.")
-    goal = " ".join(args.goal_words) if args.goal_words else args.goal
-    if args.goal_file:
-        goal = Path(args.goal_file).read_text()
-    if not goal and not args.issue:
-        raise NightshiftError('Give the agent a goal:  nightshift run --goal "Make the test suite pass" --done-when "pytest -q"')
+    if not (args.what or args.goal or args.goal_file):
+        raise NightshiftError('Say what to do:  nightshift run "Make the test suite pass" --done-when "pytest -q"')
     machine = core.get_machine(args.on)
     if args.manifest and (args.json or args.follow):
         raise NightshiftError("--manifest starts nothing: it cannot be combined with --json or --follow.")
     with contextlib.redirect_stdout(sys.stderr if args.json or args.manifest else sys.stdout):
         print(bold("\n  nightshift") + dim("  starting a shift on %s\n" % machine.name))
-        if args.issue:
-            found = issue.fetch(args.issue, args.repo)
-            goal = issue.goal(found, goal)
-            ok("Read %s" % found["url"])
-            if found["comments"]:
-                print(yellow("  ! Its comments are not sent (%d). Add what matters in your own words." % found["comments"]))
+        goal = goals.build(args.what, texts=args.goal, files=args.goal_file, repo_dir=args.repo, say=say_source)
         record = core.launch(
             machine, goal, checks=args.done_when, criteria=args.criteria, budget=args.budget,
             max_iterations=args.max_sessions, max_cost=args.max_cost, agent=args.agent, agent_cmd=args.agent_cmd,
@@ -274,7 +273,7 @@ def cmd_ls(args):
         print(json.dumps(runs, indent=1))
         return
     if not runs:
-        print('No shifts yet. Start one:  nightshift run --goal "..." --done-when "..."')
+        print('No shifts yet. Start one:  nightshift run "..." --done-when "..."')
         return
     print(dim("%-30s %-14s %-12s %-6s %-5s %-16s %s" % ("ID", "STATUS", "MACHINE", "DONE", "SESS", "TIME", "GOAL")))
     for st in runs:
@@ -495,7 +494,7 @@ quick start:
   nightshift login                                       use your Claude subscription
   nightshift machine add mybox ubuntu@my-ec2-host        register a machine you can SSH into
   nightshift cluster add big --context my-cluster        ... or a Kubernetes cluster: any size, per shift
-  nightshift run --goal "Make CI green" --done-when "make test" --budget 8h
+  nightshift run "Make CI green" --done-when "make test"   ... or a file or an issue: `nightshift run --help`
   nightshift ui                                          watch it in the browser
   nightshift report --open && nightshift pull            the next morning
 """)
@@ -551,40 +550,67 @@ quick start:
         sp.add_argument("--secret", default="nightshift-credentials", metavar="NAME",
                         help="with --manifest: the Secret of the namespace that holds the credentials (default nightshift-credentials)")
 
-    r = sub.add_parser("run", help="start a shift: an agent works toward a goal in a sandbox")
-    r.add_argument("goal_words", nargs="*", metavar="GOAL", help="the goal (or use --goal / --goal-file)")
-    r.add_argument("-g", "--goal")
-    r.add_argument("-f", "--goal-file", help="read the goal from a file (Markdown is fine)")
-    r.add_argument("-i", "--issue", metavar="REF",
-                   help="work on a GitHub issue (12, owner/repo#12, URL) or a Linear issue (ENG-123, URL); a goal adds instructions to it")
-    r.add_argument("-d", "--done-when", action="append", default=[], metavar="CMD",
+    r = sub.add_parser(
+        "run", help="start a shift: an agent works toward a goal in a sandbox", formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage='nightshift run WHAT [WHAT ...] --done-when "COMMAND" [options]',
+        description="""Start a shift: an agent works on WHAT in a sandbox, until COMMAND succeeds there.
+
+WHAT is any mix of:
+  text in quotes     "Fix the failing tests"
+  a file             spec.md
+  a GitHub issue     12  (of the repository you are in), owner/repo#12, or its URL
+  from Linear        ENG-123, or the URL of an issue or a document
+Text wins where it differs from the rest. An issue named inside a text is not read: pass it separately.
+
+  nightshift run "Fix the failing tests" --done-when "make test"
+  nightshift run ENG-123 --done-when "make test"
+  nightshift run ENG-123 docs/api.md "Only do step 1" --done-when "make test" --done-when "make lint"
+
+The code that is sent is the git repository you are in: committed files, and changes to files git knows.""")
+    r.add_argument("what", nargs="*", metavar="WHAT", help="what to do (see above)")
+    # older ways to say WHAT, for scripts
+    r.add_argument("-g", "--goal", action="append", default=[], help=argparse.SUPPRESS)
+    r.add_argument("-f", "--goal-file", action="append", default=[], help=argparse.SUPPRESS)
+
+    g = r.add_argument_group("when it is done")
+    g.add_argument("-d", "--done-when", action="append", default=[], metavar="COMMAND",
                    help="a command that must exit 0 for the goal to count as done (repeatable)")
-    r.add_argument("-c", "--criteria", action="append", default=[], metavar="TEXT",
+    g.add_argument("-c", "--criteria", action="append", default=[], metavar="TEXT",
                    help="an acceptance criterion in plain words, judged by an independent reviewer session (repeatable)")
-    r.add_argument("-b", "--budget", default="8h", help="time budget, e.g. 8h, 90m (default 8h)")
-    r.add_argument("--max-sessions", type=int, help="stop after this many agent sessions")
-    r.add_argument("--max-cost", type=float, metavar="USD", help="stop when the agent cost reaches this (agents that report cost)")
-    r.add_argument("--on", metavar="MACHINE", help="machine to run on (default: your default machine; 'local' = this computer)")
-    r.add_argument("--agent", default="claude", choices=["claude", "codex", "gemini"], help="coding agent (default claude)")
-    r.add_argument("--agent-cmd", metavar="CMD", help="use your own agent: a command that reads the prompt on stdin")
-    r.add_argument("--model", help="model name passed to the agent")
-    r.add_argument("--setup", metavar="CMD", help="command run once in the sandbox before work starts (install deps ...)")
-    r.add_argument("--protect", action="append", default=[], metavar="PATH",
+    g.add_argument("--protect", action="append", default=[], metavar="PATH",
                    help="path the agent may not change, e.g. tests/ (changes are reverted; repeatable)")
-    r.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]", help="pass an environment variable into the sandbox")
-    r.add_argument("--image", help="use this Docker image instead of the default sandbox image")
-    r.add_argument("--cpu", metavar="N", help="CPUs for the sandbox, e.g. 16")
-    r.add_argument("--memory", metavar="SIZE", help="memory for the sandbox, e.g. 64g")
-    r.add_argument("--gpus", metavar="N|all", help="GPUs for the sandbox (a number on a cluster)")
-    r.add_argument("--storage", metavar="SIZE", help="size of the workspace volume, e.g. 200g (clusters)")
-    r.add_argument("--docker-arg", action="append", default=[], metavar="ARG", help="extra argument for docker run (repeatable; Docker machines)")
-    r.add_argument("--pod-patch", metavar="FILE", help="JSON merged into the pod spec; a 'container' key is merged into the sandbox container (clusters)")
-    r.add_argument("--session-timeout", default="45m", help="longest a single agent session may take (default 45m)")
-    r.add_argument("--repo", default=".", help="repository to send (default: current directory)")
-    r.add_argument("--no-repo", action="store_true", help="start from an empty workspace")
-    r.add_argument("--follow", action="store_true", help="follow the log after starting")
-    r.add_argument("--json", action="store_true", help="print only the shift's record as JSON (progress goes to stderr)")
-    manifest_options(r)
+
+    g = r.add_argument_group("where it runs")
+    g.add_argument("--on", metavar="MACHINE", help="machine to run on (default: your default machine; 'local' = this computer)")
+    g.add_argument("--repo", default=".", help="repository to send (default: current directory)")
+    g.add_argument("--no-repo", action="store_true", help="start from an empty workspace")
+
+    g = r.add_argument_group("limits")
+    g.add_argument("-b", "--budget", default="8h", help="time budget, e.g. 8h, 90m (default 8h)")
+    g.add_argument("--max-sessions", type=int, help="stop after this many agent sessions")
+    g.add_argument("--max-cost", type=float, metavar="USD", help="stop when the agent cost reaches this (agents that report cost)")
+    g.add_argument("--session-timeout", default="45m", help="longest a single agent session may take (default 45m)")
+
+    g = r.add_argument_group("agent")
+    g.add_argument("--agent", default="claude", choices=["claude", "codex", "gemini"], help="coding agent (default claude)")
+    g.add_argument("--model", help="model name passed to the agent")
+    g.add_argument("--agent-cmd", metavar="CMD", help="use your own agent: a command that reads the prompt on stdin")
+
+    g = r.add_argument_group("sandbox")
+    g.add_argument("--setup", metavar="CMD", help="command run once in the sandbox before work starts (install deps ...)")
+    g.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]", help="pass an environment variable into the sandbox")
+    g.add_argument("--image", help="use this Docker image instead of the default sandbox image")
+    g.add_argument("--cpu", metavar="N", help="CPUs for the sandbox, e.g. 16")
+    g.add_argument("--memory", metavar="SIZE", help="memory for the sandbox, e.g. 64g")
+    g.add_argument("--gpus", metavar="N|all", help="GPUs for the sandbox (a number on a cluster)")
+    g.add_argument("--storage", metavar="SIZE", help="size of the workspace volume, e.g. 200g (clusters)")
+    g.add_argument("--docker-arg", action="append", default=[], metavar="ARG", help="extra argument for docker run (repeatable; Docker machines)")
+    g.add_argument("--pod-patch", metavar="FILE", help="JSON merged into the pod spec; a 'container' key is merged into the sandbox container (clusters)")
+
+    g = r.add_argument_group("output")
+    g.add_argument("--follow", action="store_true", help="follow the log after starting")
+    g.add_argument("--json", action="store_true", help="print only the shift's record as JSON (progress goes to stderr)")
+    manifest_options(g)
     r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("ls", help="list shifts on all machines")
@@ -658,7 +684,11 @@ quick start:
 
 def main(argv=None):
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
+    if extra and getattr(args, "func", None) is cmd_run and not any(e.startswith("-") for e in extra):
+        args.what += extra   # argparse takes WHAT in one piece only; people also write it after an option
+    elif extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
     if not getattr(args, "func", None):
         parser.print_help()
         return 0

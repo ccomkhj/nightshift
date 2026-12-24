@@ -17,7 +17,7 @@ HTML report and a Slack message in the morning.
 
 ```console
 $ nightshift machine add gpu-box ubuntu@ec2-12-34-56-78.compute.amazonaws.com
-$ nightshift run --goal "Make the test suite pass on Python 3.13" \
+$ nightshift run "Make the test suite pass on Python 3.13" \
                  --done-when "pytest -q" --protect tests/ --budget 8h
 
   ✓ Machine gpu-box is ready (32 CPUs, 124 GB RAM, 410 GB free disk)
@@ -81,7 +81,7 @@ nightshift login
 # 3. From your repository, start a shift.
 cd my-repo
 nightshift run \
-  --goal "Migrate the HTTP client from requests to httpx. Keep the public API unchanged." \
+  "Migrate the HTTP client from requests to httpx. Keep the public API unchanged." \
   --done-when "pytest -q" \
   --done-when "ruff check ." \
   --criteria "No module imports requests any more" \
@@ -276,7 +276,7 @@ nightshift machine ls | rm | default
 nightshift cluster add NAME          register a Kubernetes namespace (--context, -n, --cpu, --memory, ...)
 
 nightshift login                     use your Claude subscription (once)
-nightshift run [GOAL] [--json]       start a shift (see options below)
+nightshift run WHAT [--json]         start a shift (see options below)
 nightshift ls                        list shifts on all machines
 nightshift status [ID] [-w]          definition of done, sessions, budget
 nightshift logs [ID] [-f]            the shift log; --session N for one agent session
@@ -300,7 +300,7 @@ may start in between. `run --json` prints the shift's record, so the script can 
 the shift it started:
 
 ```bash
-record=$(nightshift run --json --on "$machine" --repo "$checkout" --goal-file "$spec") || exit 1
+record=$(nightshift run --json --on "$machine" --repo "$checkout" "$spec") || exit 1
 id=$(printf '%s' "$record" | jq -er '.id') || exit 1
 nightshift status "$id" --json
 ```
@@ -309,8 +309,7 @@ nightshift status "$id" --json
 
 | Option | Default | |
 |---|---|---|
-| `-g, --goal TEXT` / `-f, --goal-file FILE` | | The goal. A Markdown file works well for long briefs. |
-| `-i, --issue REF` | | Work on a GitHub issue (`12`, `owner/repo#12`, URL) or a Linear issue (`ENG-123`, URL). A goal given as well adds instructions. See [the guide](docs/how-to-use.md#work-on-a-github-or-linear-issue). |
+| `WHAT` (repeatable) | | What to do: a text in quotes, a file (`spec.md`), a GitHub issue (`12`, `owner/repo#12`, URL), or a Linear issue or document (`ENG-123`, URL). Any mix; text wins. See [the guide](docs/how-to-use.md#work-on-a-spec-or-an-issue). |
 | `-d, --done-when CMD` | | Command that must exit 0 (repeatable). |
 | `-c, --criteria TEXT` | | Plain-word criterion for the reviewer (repeatable). |
 | `--protect PATH` | | Path the agent may not modify (repeatable). |
@@ -372,7 +371,7 @@ anything else you want to trigger.
 nightshift run "Fix the failing tests" -d "make test" --protect tests/
 
 # A refactor with a hard guarantee and a soft one
-nightshift run -f docs/migration-brief.md -d "pytest -q" -d "mypy src" \
+nightshift run docs/migration-brief.md -d "pytest -q" -d "mypy src" \
   -c "No file under src/ imports the legacy db module"
 
 # Performance work on a big machine: your benchmark script decides
@@ -385,7 +384,7 @@ nightshift run "Reach 92% validation accuracy on CIFAR-10 with a model under 5M 
   --gpus all --budget 12h --session-timeout 2h --on gpu-box
 
 # Greenfield, no repository
-nightshift run --no-repo -f idea.md -c "A README explains how to run it" -c "It has tests and they pass"
+nightshift run idea.md --no-repo -c "A README explains how to run it" -c "It has tests and they pass"
 ```
 
 ## Security model

@@ -779,7 +779,7 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
     cfg = load_config()
     goal = (goal or "").strip()
     if not goal:
-        raise NightshiftError("A goal is required (--goal, --goal-file or --issue).")
+        raise NightshiftError("A goal is required.")
     kind = "custom" if agent_cmd else agent
     if kind not in AGENT_ENV:
         raise NightshiftError("Unknown agent '%s'. Choose from: claude, codex, gemini, or use --agent-cmd." % agent)

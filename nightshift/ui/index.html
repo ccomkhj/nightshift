@@ -209,7 +209,7 @@ function renderMain(){
     const html = `<div class="empty"><div style="font-size:54px">🌙</div><h1>Give it a goal before bed.</h1>
       <div>Wake up to a report. Start a shift here, or from your terminal:</div>
       <pre>nightshift machine add mybox ubuntu@your-host
-nightshift run --goal "Make CI green" --done-when "make test"</pre></div>`;
+nightshift run "Make CI green" --done-when "make test"</pre></div>`;
     if(S.lastMain !== html){ $('#main').innerHTML = html; S.lastMain = html; }
     return;
   }

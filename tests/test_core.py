@@ -9,9 +9,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from nightshift import core, issue, server
-from nightshift.cli import build_parser
+from nightshift import core, goal, server
+from nightshift.cli import build_parser, main
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -96,20 +97,18 @@ class CoreCase(unittest.TestCase):
         data = {"number": 12, "title": "Crash on empty input", "body": "Steps:\r\n1. run", "url": "https://github.com/o/r/issues/12", "comments": [{}, {}]}
         calls = self.fake_command("gh", "print(%r)" % json.dumps(data))
         for ref, want in (("12", ["12"]), ("#12", ["12"]), ("o/r#12", ["12", "-R", "o/r"]), (data["url"], [data["url"]])):
-            found = issue.fetch(ref, self.tmp.name)
+            found = goal.fetch(ref, self.tmp.name)
             args, _, cwd = calls()
             self.assertEqual(args[:-2], ["issue", "view"] + want)
             self.assertEqual(os.path.realpath(cwd), os.path.realpath(self.tmp.name))   # a bare number means the repository that is sent
-        self.assertEqual((found["name"], found["comments"]), ("Issue #12", 2))
-        text = issue.goal(found, "Only step 1")
-        self.assertTrue(text.startswith("Issue #12: Crash on empty input\n\nSteps:\n1. run\n"), text)
-        self.assertTrue(text.endswith("they win:\nOnly step 1"), text)
+        self.assertEqual((found["origin"], found["comments"]), (data["url"], 2))
+        self.assertTrue(found["text"].startswith("Issue #12: Crash on empty input\n\nSteps:\n1. run\n"), found["text"])
         self.fake_command("gh", "print(%r)" % json.dumps(dict(data, url="https://github.com/o/r/pull/12")))
         with self.assertRaisesRegex(core.NightshiftError, "is a pull request"):
-            issue.fetch("12")
+            goal.fetch("12")
         self.fake_command("gh", "sys.exit('no such issue')")
         with self.assertRaisesRegex(core.NightshiftError, "no such issue"):
-            issue.fetch("12")
+            goal.fetch("12")
 
     def test_a_linear_issue_is_what_the_tool_returned_not_what_the_model_says(self):
         entity = {"identifier": "ENG-7", "title": "T", "description": "The real text", "url": "https://linear.app/x/issue/ENG-7", "comments": [{"id": "1"}]}
@@ -118,27 +117,76 @@ class CoreCase(unittest.TestCase):
         show = lambda events: "print(%r)" % "\n".join(map(json.dumps, events))
         calls = self.fake_command("claude", show(events))
         for ref in ("ENG-7", "eng-7", "https://linear.app/x/issue/ENG-7/some-title"):
-            self.assertEqual(issue.fetch(ref)["body"], "The real text")
+            self.assertIn("\n\nThe real text\n\n", goal.fetch(ref)["text"])
         args, prompt, _ = calls()
         self.assertIn('"id": "ENG-7"', prompt)
         self.assertEqual(args[args.index("--tools") + 1], "ToolSearch")   # Claude may read Linear and nothing else
-        self.assertEqual(args[args.index("--allowedTools") + 1:], ["ToolSearch"] + issue.LINEAR_TOOLS)
+        self.assertEqual(args[args.index("--allowedTools") + 1:], ["ToolSearch"] + goal.LINEAR_TOOLS)
         none = {"type": "user", "message": {"content": [{"type": "tool_result", "content": '{"entities": []}'}]}}
         for events, why in (([answer(dict(entity, identifier="ENG-8"))], "no issue ENG-7"), ([none], "no issue ENG-7"), ([], "no Linear tool")):
             self.fake_command("claude", show(events + [{"type": "result", "result": "no Linear tool"}]))
             with self.assertRaisesRegex(core.NightshiftError, why):
-                issue.fetch("ENG-7")
+                goal.fetch("ENG-7")
 
     def test_an_error_of_the_linear_tool_is_shown(self):
         events = [{"type": "user", "message": {"content": [{"type": "tool_result", "content": "Entity not found", "is_error": True}]}}, {"type": "result", "result": "ok"}]
         self.fake_command("claude", "print(%r)" % "\n".join(map(json.dumps, events)))
         with self.assertRaisesRegex(core.NightshiftError, "Entity not found"):
-            issue.fetch("ENG-7")
+            goal.fetch("ENG-7")
 
-    def test_what_is_not_an_issue_is_refused(self):
-        for bad in ("", "fix the tests", "o/r", "o/r12", "https://github.com/o/r/pull/3", "https://example.com/ENG-7"):
-            with self.subTest(ref=bad), self.assertRaisesRegex(core.NightshiftError, "is not an issue"):
-                issue.fetch(bad)
+    def test_a_linear_document_is_known_by_the_end_of_its_address(self):
+        url = "https://linear.app/x/document/new-title-0123456789ab"
+        entity = {"title": "Spec", "body": "All of it", "url": url, "comments": []}
+        event = {"type": "user", "message": {"content": [{"type": "tool_result", "content": json.dumps({"entities": [entity]})}]}}
+        calls = self.fake_command("claude", "print(%r)" % json.dumps(event))
+        self.assertTrue(goal.fetch("https://linear.app/x/document/old-title-0123456789ab#part")["text"].startswith("Document: Spec\n\nAll of it\n"))
+        self.assertIn('"type": "Document", "id": "https://linear.app/x/document/old-title-0123456789ab"', calls()[1])
+        long = dict(entity, body="long " * 20000 + "the end")   # Claude Code shortens the message, and has the whole beside it
+        event = {"type": "user", "tool_use_result": {"content": json.dumps({"entities": [long]})},
+                 "message": {"content": [{"type": "tool_result", "content": "<persisted-output>\nOutput too large"}]}}
+        self.fake_command("claude", "print(%r)" % json.dumps(event))
+        self.assertIn("the end\n\nSource:", goal.fetch(url)["text"])
+        self.fake_command("claude", "print(%r)" % json.dumps(dict(event, tool_use_result=None)))
+        with self.assertRaisesRegex(core.NightshiftError, "save the text as a file"):   # never a part of a spec
+            goal.fetch(url)
+        self.fake_command("claude", "print(%r)" % json.dumps({"type": "user", "tool_use_result": {"content": '{"entities": []}'}}))
+        with self.assertRaisesRegex(core.NightshiftError, "no document"):
+            goal.fetch("https://linear.app/x/document/other-ba9876543210")
+
+    def test_what_to_do_is_any_mix_of_texts_files_and_issues(self):
+        spec, other = Path(self.tmp.name) / "spec.md", Path(self.tmp.name) / "my notes.md"
+        spec.write_text("# The spec\n")
+        other.write_text("Notes")
+        self.fake_command("gh", "print(%r)" % json.dumps({"number": 7, "title": "T", "body": "B", "url": "https://github.com/o/r/issues/7", "comments": [{}]}))
+        self.assertEqual(goal.build(["Fix the tests"]), "Fix the tests")       # alone, each is the goal as it is
+        self.assertEqual(goal.build([str(spec)]), "# The spec")
+        heard = []
+        text = goal.build(["Only step 1", "7", str(spec), str(other)], say=lambda line, warning=None: heard.append((line, bool(warning))))
+        places = [text.index(part) for part in ("Issue #7: T", "# The spec", "Notes", "they win:\n\nOnly step 1")]
+        self.assertEqual(places, sorted(places))
+        self.assertEqual(heard, [("Read https://github.com/o/r/issues/7", True), ("Read file %s" % spec, False),
+                                 ("Read file %s" % other, False), ("Text: Only step 1", False)])
+        self.assertIn("Notes", goal.build([], texts=["x"], files=[str(spec), str(other)]))   # --goal and --goal-file drop nothing
+
+    def test_what_is_neither_a_file_nor_an_issue_starts_nothing(self):
+        folder = Path(self.tmp.name)
+        (folder / "photo.png").write_bytes(b"\x89PNG\xff")
+        (folder / "empty.md").write_text("\n")
+        for bad, why in (("sepc.md", "not a file"), ("Refactor", "not a file"), (" ", "is empty"), ("o/r", "not a file"),
+                         ("https://github.com/o/r/pull/3", "not a file"), ("https://linear.app/x/project/y-0123456789ab", "not a file"),
+                         (str(folder), "is a folder"), (str(folder / "photo.png"), "not a text file"), (str(folder / "empty.md"), "is empty")):
+            with self.subTest(what=bad), self.assertRaisesRegex(core.NightshiftError, why):
+                goal.build([bad])
+
+    def test_what_to_do_may_come_after_an_option(self):
+        seen = {}
+        with mock.patch.object(core, "launch", lambda machine, text, **kw: seen.update(kw, text=text) or {"id": "x-1"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["run", "Do a thing", "--on", "local", "-d", "make test", "Then another", "--json"]), 0)
+        self.assertEqual((seen["text"], seen["checks"]), ("Do a thing\n\nThen another", ["make test"]))
+        for wrong in (["run", "Do a thing", "--isue", "x"], ["ls", "x"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                main(wrong)
 
     def test_env_collection(self):
         os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "sk-test"
@@ -222,7 +270,7 @@ class CoreCase(unittest.TestCase):
     def test_cli_parses_a_full_run(self):
         args = build_parser().parse_args(["run", "Make", "it", "work", "-d", "make test", "-d", "make lint", "-c", "docs updated",
                                           "-b", "6h", "--protect", "tests/", "--on", "box", "--gpus", "all"])
-        self.assertEqual(args.goal_words, ["Make", "it", "work"])
+        self.assertEqual(args.what, ["Make", "it", "work"])
         self.assertEqual(args.done_when, ["make test", "make lint"])
         self.assertEqual((args.budget, args.on, args.gpus), ("6h", "box", "all"))
 
