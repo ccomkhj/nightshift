@@ -182,7 +182,7 @@ def main(argv):
             kinds = {KINDS[k] for k in args[1].split(",")}
             print(json.dumps({"items": [public(o) for _, o in selected(db, kinds, opt("-l"))]}))
         elif verb == "create":
-            for obj in [json.loads(doc) for doc in sys.stdin.read().split("\n---\n")]:
+            for obj in [json.loads(doc) for doc in sys.stdin.read().split("---\n")[1:]]:
                 key = "%s/%s" % (obj["kind"], obj["metadata"]["name"])
                 if obj["kind"] == "Pod" and (ROOT / "refuse-pods").exists():
                     sys.stderr.write("Error from server (Forbidden): " + (ROOT / "refuse-pods").read_text())

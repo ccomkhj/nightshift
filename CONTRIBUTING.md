@@ -11,8 +11,8 @@ NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=docker-desktop python -m unittest tests.
 python -m nightshift demo && python -m nightshift ui # try your change by hand
 ```
 
-The cluster tests work with any local cluster (Docker Desktop, kind, minikube). They use the namespaces
-`nightshift-e2e` and `nightshift-e2e-team` and delete them. Run them after every change to `kube.py`: the
+The cluster tests work with any local cluster (Docker Desktop, kind, minikube). They use namespaces of their
+own (`nightshift-e2e-...`) and delete them. Run them after every change to `kube.py`: the
 fast tests check nightshift's logic, but only a cluster checks the manifests. CI runs them on several
 Kubernetes versions, because clusters differ in what they accept.
 

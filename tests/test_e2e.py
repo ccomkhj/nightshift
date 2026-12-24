@@ -2,6 +2,7 @@
 By default the sandbox is Docker on this computer. With NIGHTSHIFT_E2E_CONTEXT=<kube context>
 it is a pod in that cluster (CI uses kind clusters), and what only a real cluster can show is
 tested too. The cluster tests work in namespaces of their own and delete them."""
+import base64
 import json
 import os
 import subprocess
@@ -76,8 +77,8 @@ class DockerShift(E2ECase):
 
 @unittest.skipUnless(os.environ.get("NIGHTSHIFT_E2E") and CONTEXT, "set NIGHTSHIFT_E2E=1 and NIGHTSHIFT_E2E_CONTEXT to run")
 class ClusterShift(E2ECase):
-    NAMESPACE = "nightshift-e2e"
-    TEAM = "nightshift-e2e-team"
+    NAMESPACE = "nightshift-e2e-%d" % os.getpid()   # of this process: tests can run at the same time
+    TEAM = NAMESPACE + "-team"
 
     @classmethod
     def tearDownClass(cls):
@@ -151,10 +152,11 @@ class ClusterShift(E2ECase):
     def test_credentials_stay_in_the_secret_and_can_be_replaced(self):
         self.add_cluster()
         script = 'case "$TOKEN" in renewed-*) touch done.txt;; *) touch "try-$NIGHTSHIFT_SESSION";; esac'
-        rid = self.run_agent("Use the token", script, "--max-sessions", "1", "-e", "TOKEN=expired-4711")
+        rid = self.run_agent("Use the token", script, "--max-sessions", "1", "-e", "TOKEN=expired-4711", "-e", "NOTE=\u00fc \U0001f319 \"quoted\"")
         self.assertEqual(self.wait_ended(rid)["status"], "out_of_budget")
         secret = json.loads(self.kubectl("-n", self.NAMESPACE, "get", "secret", "nightshift-" + rid, "-o", "json"))
         self.assertIn("TOKEN", secret["data"])
+        self.assertEqual(base64.b64decode(secret["data"]["NOTE"]).decode(), "\u00fc \U0001f319 \"quoted\"")
         self.assertNotIn("expired-4711", json.dumps(secret["metadata"]))
         argv = [sys.executable, "-c", "from nightshift import core; m, r = core.find_run(%r); "
                 "print(m.sh(r, 'ls /workspace; env')[1])" % rid]

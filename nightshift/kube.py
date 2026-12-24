@@ -79,6 +79,13 @@ def merge(base, patch):
     return base
 
 
+def documents(objects):
+    """Objects as the text `kubectl create -f` reads. It starts with a separator because older kubectls take a
+    stream that starts with "{" for JSON, and then fail at the first separator. Characters outside ASCII stay
+    as they are: JSON escapes some of them in a way that YAML does not know."""
+    return "".join("---\n%s\n" % json.dumps(o, indent=1, ensure_ascii=False) for o in objects)
+
+
 def pod_spec(run_id, size, cluster):
     """The pod of a shift. `size` is the ANN_SIZE record; `cluster` a KubeMachine."""
     name = obj_name(run_id)
@@ -267,8 +274,7 @@ class KubeMachine(Machine):
     def create(self, objects, what, dry_run=False):
         """`kubectl create`, not `apply`: apply would copy the Secret in clear text into an annotation.
         Separate documents, not a List: kubectl leaves the validation of those to the cluster."""
-        body = "\n---\n".join(json.dumps(o) for o in objects)
-        self.must(["create", "-f", "-"] + (["--dry-run=server"] if dry_run else []), what, stdin=body.encode())
+        self.must(["create", "-f", "-"] + (["--dry-run=server"] if dry_run else []), what, stdin=documents(objects).encode())
 
     def preflight(self, run_id, size, objects=()):
         """Ask the cluster whether it would accept these objects and the pod of the Job. A Job is always
@@ -428,7 +434,7 @@ class KubeMachine(Machine):
                                       "touch /nightshift/.ready; } || exit %d; exec python3 /nightshift/runner.py" % NO_UPLOAD]
         for obj in (config, claim, job):
             obj["metadata"]["namespace"] = self.namespace
-        return "\n---\n".join(json.dumps(o, indent=1) for o in (config, claim, job)) + "\n"
+        return documents((config, claim, job))
 
     def wait_running(self, run_id, say, timeout=START_TIMEOUT):
         """Wait for the shift pod to run; report what the cluster is waiting for. Returns the pod name."""

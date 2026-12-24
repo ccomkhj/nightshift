@@ -95,7 +95,8 @@ class ManifestCase(unittest.TestCase):
             upload.write_bytes(os.urandom(1100000))
             with self.assertRaises(core.NightshiftError):
                 m.manifest("x-1", upload, {"name": "mine", "optional": False}, "img", {})
-        objs = {o["kind"]: o for o in map(json.loads, text.split("\n---\n"))}
+        objs = {o["kind"]: o for o in map(json.loads, text.split("---\n")[1:])}
+        self.assertTrue(text.startswith("---\n"))                   # kubectl 1.31 cannot read it otherwise
         self.assertEqual(sorted(objs), ["ConfigMap", "Job", "PersistentVolumeClaim"])
         self.assertEqual({o["metadata"]["namespace"] for o in objs.values()}, {"team"})
         size = json.loads(objs["PersistentVolumeClaim"]["metadata"]["annotations"][kube.ANN_SIZE])
