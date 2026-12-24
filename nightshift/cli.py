@@ -250,7 +250,8 @@ def cmd_run(args):
     print("  Steer it      " + bold('nightshift tell "focus on the parser first"'))
     print("  In the morning  " + bold("nightshift report --open") + dim("   then   ") + bold("nightshift pull"))
     print()
-    print(dim("  The shift runs on %s by itself. You can close your laptop.\n" % machine.name))
+    print(dim("  The shift runs on this computer: keep it awake.\n" if machine.name == "local" else
+              "  The shift runs on %s by itself. You can close your laptop.\n" % machine.name))
     if args.follow:
         return follow(machine, record["id"])
 

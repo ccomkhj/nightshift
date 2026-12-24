@@ -347,7 +347,7 @@ sleep 1; kill $t 2>/dev/null; true; }""" % "|".join(TERMINAL)
 CHECK_SCRIPT = r"""
 echo "os=$(uname -sm)"
 echo "cpus=$( (nproc || sysctl -n hw.ncpu) 2>/dev/null)"
-echo "mem_kb=$( (awk '/MemTotal/{print $2}' /proc/meminfo) 2>/dev/null)"
+echo "mem_kb=$( (awk '/MemTotal/{print $2}' /proc/meminfo || echo $(( $(sysctl -n hw.memsize) / 1024 ))) 2>/dev/null)"
 echo "disk_kb=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}')"
 echo "gpu=$( (nvidia-smi --query-gpu=name --format=csv,noheader | head -1) 2>/dev/null)"
 if docker info >/dev/null 2>&1; then echo "docker=docker"

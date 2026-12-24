@@ -58,6 +58,7 @@ class LoopCase(unittest.TestCase):
     def test_succeeds_when_checks_pass(self):
         cmd = self.agent("""
             pathlib.Path('out%d.txt' % n).write_text('x')
+            pathlib.Path('__pycache__').mkdir(exist_ok=True); pathlib.Path('__pycache__/a.pyc').write_text(str(n))
             if n == 2: pathlib.Path('done').write_text('1')
             pathlib.Path(os.environ['NIGHTSHIFT_SUMMARY_FILE']).write_text('did step %d' % n)
         """)

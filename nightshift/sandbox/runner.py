@@ -41,6 +41,7 @@ TERMINAL = ("succeeded", "out_of_budget", "stalled", "blocked", "stopped", "fail
 SECRET_ENV = ("NIGHTSHIFT_SLACK_WEBHOOK", "NIGHTSHIFT_SLACK_BOT_TOKEN", "NIGHTSHIFT_WEBHOOK")
 MAX_CRASHES = 3  # the sandbox was killed this often without finishing a session in between
 LOGIN_ERRORS = ("authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error")
+JUNK = "__pycache__/\n*.pyc\n.pytest_cache/\n.venv/\nnode_modules/\n.DS_Store\n"
 GOAL_CRITERION = "The goal, as stated, is fully achieved and you verified it yourself (not just claimed in notes)."
 
 
@@ -641,6 +642,12 @@ class Runner:
                 self.log("No repository was uploaded: starting from an empty workspace")
                 self.git("checkout", "-q", "-b", branch)
                 self.git("commit", "-q", "--allow-empty", "-m", "nightshift: empty workspace", check=True)
+        # what running the checks leaves behind is not work, also in a repository without a .gitignore
+        exclude = WS / ".git" / "info" / "exclude"
+        if JUNK not in read_text(exclude):
+            exclude.parent.mkdir(exist_ok=True)
+            with open(exclude, "a", encoding="utf-8") as fh:
+                fh.write("\n" + JUNK)
         if not self.state.get("base_sha"):
             self.state["base_sha"] = self.git("rev-parse", "HEAD", check=True)[1].strip()
         self.state["branch"] = branch

@@ -324,7 +324,8 @@ class KubeMachine(Machine):
     def check(self):
         rc, out, err = self.kubectl(["version", "-o", "json"], timeout=30)
         if rc != 0:
-            raise NightshiftError("Cannot reach cluster '%s' (context %s).\n%s" % (self.name, self.context, err.strip()[-800:]))
+            hint = "\nSee the contexts you have with:  kubectl config get-contexts" if "does not exist" in err else ""
+            raise NightshiftError("Cannot reach cluster '%s' (context %s).\n%s%s" % (self.name, self.context, err.strip()[-800:], hint))
         version = (json.loads(out).get("serverVersion") or {}).get("gitVersion", "?")
         facts = ["context %s" % self.context, "namespace %s" % self.namespace]
         res = {"ok": True, "status": "Kubernetes %s" % version, "hint": ""}

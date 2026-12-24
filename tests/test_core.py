@@ -1,5 +1,9 @@
+import contextlib
+import io
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -135,6 +139,26 @@ class CoreCase(unittest.TestCase):
             self.assertTrue(server.FILE_RE.match(ok), ok)
         for bad in ("../x", "spec.json", "iterations/1/agent.log", "workspace/.env", "/etc/passwd", "run.log/../../x"):
             self.assertFalse(server.FILE_RE.match(bad), bad)
+
+    def test_documented_commands_exist(self):
+        seen = 0
+        for doc in ("docs/how-to-use.md", "README.md"):
+            text = (REPO / doc).read_text().replace("\\\n", " ")
+            commands = [l for block in re.findall(r"```bash\n(.*?)```", text, re.S) for l in block.splitlines()]
+            commands += [c for c in re.findall(r"`(nightshift [^`]+)`", text) if "..." not in c and "|" not in c]
+            for line in commands:
+                if not re.match(r"nightshift [a-z]", line) or line.startswith("nightshift/"):
+                    continue
+                argv = shlex.split(line, comments=True)[1:]
+                argv = argv[:next((i for i, a in enumerate(argv) if a in (">", "|")), len(argv))]
+                needs_more = argv in (["cluster", "add"], ["machine", "add"], ["tell"], ["rm"])   # a mention, not a command to type
+                with self.subTest(doc=doc, line=line), contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:
+                        needs_more or build_parser().parse_args(argv)
+                    except SystemExit:
+                        self.fail(err.getvalue())
+                seen += 1
+        self.assertGreater(seen, 40)
 
     def test_cli_parses_a_full_run(self):
         args = build_parser().parse_args(["run", "Make", "it", "work", "-d", "make test", "-d", "make lint", "-c", "docs updated",

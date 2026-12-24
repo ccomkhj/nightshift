@@ -9,7 +9,7 @@ can SSH into, or a Kubernetes cluster where every shift gets a pod of exactly th
 It keeps the agent working toward one goal until a definition of done is met, and sends you an
 HTML report and a Slack message in the morning.
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Dashboard](#dashboard) · [Commands](#commands) · [Security](#security-model) · [FAQ](#faq)
+**[How to use](docs/how-to-use.md)** · [Quick start](#quick-start) · [How it works](#how-it-works) · [Dashboard](#dashboard) · [Commands](#commands) · [Security](#security-model) · [FAQ](#faq)
 
 ![nightshift dashboard](docs/dashboard.png)
 
@@ -52,6 +52,8 @@ nightshift is the missing piece: a small tool that turns *"a machine I can SSH i
 | **Zero dependencies** | Pure Python standard library. No server to host, no database, no account. |
 
 ## Quick start
+
+**New here? [How to use nightshift](docs/how-to-use.md) takes you from the installation to your first result, step by step.**
 
 **Requirements:** Python 3.9+, `git` and `ssh` on your computer. Docker on the machine that does the work.
 
@@ -202,8 +204,8 @@ A shift submitted with `kubectl` has a ConfigMap with the upload instead, and sh
   show the scheduler's own message. If a quota or a policy of the cluster forbids the sandbox, `run` fails
   at once with the cluster's reason.
 - **Survives running out of memory.** The agent is told that it hit the limit, so that it can use less.
-  If it keeps happening, the shift ends with a report that says so, and `nightshift resume --memory` continues
-  it in a bigger pod.
+  If it keeps happening, the shift ends with a report that says so, and `nightshift resume --memory 16g`
+  continues it in a bigger pod.
 - **Replaces credentials.** A token expired during the night? Run `nightshift login`, then
   `nightshift resume -e CLAUDE_CODE_OAUTH_TOKEN`.
 - **No cluster access from the sandbox.** The pod gets no service account token.
@@ -225,8 +227,8 @@ dataset that is already in the cluster:
 
 **For a team,** an admin applies [`docs/kubernetes-namespace.yaml`](docs/kubernetes-namespace.yaml) once: a
 namespace, a Role with the least nightshift needs, and a NetworkPolicy that keeps sandboxes away from the
-cluster and your private network (if your network plugin enforces such policies). Then everyone runs `nightshift cluster add big --context my-cluster` and
-sees the same shifts. Members of the namespace can read each other's shifts and Secrets: give teams that
+cluster and your private network (if your network plugin enforces such policies). Then everyone runs
+`nightshift cluster add big --context my-cluster` and sees the same shifts. Members of the namespace can read each other's shifts and Secrets: give teams that
 must not a namespace of their own.
 
 The sandbox image is pulled from `ghcr.io/ccomkhj/nightshift-sandbox`. A cluster cannot build a
