@@ -45,7 +45,7 @@ nightshift is the missing piece: a small tool that turns *"a machine I can SSH i
 |---|---|
 | **Your machines** | Register any SSH destination: an EC2 instance, a GPU workstation, a home server. The only requirement on the machine is Docker. Nothing else is installed there. |
 | **Or your cluster** | Register a Kubernetes namespace and size each shift on its own: `--cpu 32 --memory 128g --gpus 1`. The cluster finds or adds the node, and releases it when the shift ends. Nothing is installed in the cluster. |
-| **A goal, not a prompt** | You state the goal and a definition of done: commands that must exit 0, and optionally criteria in plain words that an independent reviewer session must accept. The agent is not done until they pass. |
+| **A goal, not a prompt** | You state the goal, as a sentence, a spec file, or a GitHub or Linear issue, and a definition of done: commands that must exit 0, and optionally criteria in plain words that an independent reviewer session must accept. The agent is not done until they pass. |
 | **Runs without you** | The whole loop lives in the sandbox on the remote machine. Close the laptop, lose Wi-Fi, go to sleep. |
 | **Sandboxed** | The agent gets a disposable container with sudo. It never touches the host, your SSH keys or your GitHub credentials. |
 | **A morning report** | One self-contained HTML file: what was achieved, before/after of every criterion, a timeline, the diff. Also posted to Slack. |
@@ -93,6 +93,16 @@ nightshift report --open        # the HTML report
 nightshift pull                 # fetch the result as a local branch: nightshift/<id>
 git diff HEAD...nightshift/<id>
 ```
+
+The goal can also be a spec or an issue, in any mix with text:
+
+```bash
+nightshift run spec.md --done-when "pytest -q"                       # a file
+nightshift run 12 --done-when "pytest -q"                            # a GitHub issue of this repository
+nightshift run ENG-123 "Only do step 1" --done-when "pytest -q"      # a Linear issue, and your own words
+```
+
+Your computer reads the issue; the sandbox gets only its text. [How that works](docs/how-to-use.md#work-on-a-spec-or-an-issue).
 
 ### Run a shift on Kubernetes
 
@@ -320,7 +330,7 @@ nightshift status "$id" --json
 | `--agent` | `claude` | `claude`, `codex` or `gemini`. |
 | `--agent-cmd CMD` | | Any other agent: a command that reads the prompt on stdin. |
 | `--model NAME` | | Passed to the agent. |
-| `--setup CMD` | | Runs once in the sandbox before work starts, e.g. `pip install -e .[dev]`. |
+| `--setup CMD` | | Runs once per shift before work starts, e.g. `pip install -e .[dev]`. It does not run again after `resume` or the loss of a node; what must survive that belongs in the image. |
 | `-e, --env NAME[=VALUE]` | | Pass an environment variable into the sandbox (repeatable). |
 | `--image IMAGE` | built-in | Use your own image (needs python3, git, bash and the agent CLI). |
 | `--cpu N` / `--memory SIZE` | cluster: 2 / 8Gi | Size of the sandbox, e.g. `--cpu 16 --memory 64g`. On a Docker machine these are limits. |
@@ -329,6 +339,7 @@ nightshift status "$id" --json
 | `--docker-arg ARG` | | Anything else for `docker run`, e.g. `--docker-arg=--network=none` (Docker machines). |
 | `--pod-patch FILE` | | JSON merged into the pod spec; a `container` key is merged into the sandbox container (clusters). |
 | `--session-timeout` | `45m` | Longest a single agent session may run. |
+| `--repo PATH` | current directory | The repository to send. |
 | `--no-repo` | | Start from an empty workspace. |
 | `--manifest` | | Start nothing; print a manifest for `kubectl create -f` (clusters). `--secret NAME` says where its credentials are. |
 | `--json` | | Print only the shift's record (`id`, `branch`, `upstream_sha`, ...) as JSON on stdout; progress goes to stderr. On failure stdout stays empty. Cannot be combined with `--follow`. |
@@ -347,6 +358,9 @@ nightshift status "$id" --json
 
 Codex uses `OPENAI_API_KEY` and Gemini `GEMINI_API_KEY` from your shell. `~/.nightshift/env` holds
 `KEY=VALUE` lines that go into every sandbox. Anything else the agent needs goes through `--env`.
+
+The guide shows how to give a shift [access to AWS](docs/how-to-use.md#give-the-shift-access-to-aws) (on EKS with an
+IAM role, without keys) and [MCP servers](docs/how-to-use.md#give-the-shift-mcp-servers).
 
 ### Customising the sandbox
 
@@ -397,6 +411,8 @@ exactly what the boundary is:
 - **Your secrets:** the sandbox receives a git bundle, not your credentials. No SSH keys, no
   GitHub token, no cloud credentials, unless you pass them with `--env`. The agent's own login
   is in the sandbox by necessity.
+- **Issues:** a GitHub or Linear issue is read on your computer, and only its text is sent. The agent does what
+  that text says, so read an issue first if a stranger could have written it.
 - **Your repository:** the agent cannot push anywhere. Its work stays on a branch in the sandbox
   until *you* run `nightshift pull`, review the diff and merge.
 - **Network:** the sandbox has outbound network access by default, because the agent must reach
@@ -453,8 +469,8 @@ Use WSL. The remote machine must run Linux.
 nightshift is new. The shift loop, the backends (SSH, local Docker, Kubernetes), the dashboard,
 reports and Slack delivery are covered by tests, including a complete shift in Docker. On real clusters
 (Docker Desktop, and kind with several Kubernetes versions in CI) the tests also evict the pod, exhaust its
-memory and run with the permissions of a team member. The Kubernetes backend has not yet been run on a
-managed cluster (EKS, GKE) with autoscaling and spot nodes. The Claude Code
+memory and run with the permissions of a team member. On a managed cluster it has so far run one short shift
+(EKS, with an IAM role); autoscaling and spot nodes there are untested. The Claude Code
 adapter has been run for real; the Codex and Gemini adapters follow their documented
 non-interactive modes and need more field testing. Reports of what breaks are very welcome.
 
@@ -471,7 +487,7 @@ builds on that:
 - **Right-sized phases:** a small pod while the agent thinks and edits, a large one only while it
   trains or benchmarks
 - **A control plane in the cluster:** a shared team dashboard, a queue with quotas and priorities,
-  scheduled shifts (`--at 23:00`, nightly maintenance goals), shifts started from a Linear or GitHub issue
+  scheduled shifts (`--at 23:00`, nightly maintenance goals), shifts that start by themselves from a Linear or GitHub issue
 - **Cost in the report:** node-hours and agent spend per shift, with a budget in dollars across both
 - **Images built in the cluster** from `.nightshift/Dockerfile` (BuildKit), no registry setup by hand
 - **Network allowlists** as NetworkPolicy, and a hardened runtime (gVisor, Kata) by default where available
