@@ -28,6 +28,10 @@ $ nightshift run "Make the test suite pass on Python 3.13" \
   The shift runs on gpu-box by itself. You can close your laptop.
 ```
 
+![How a shift works: the agent empties the tests, nightshift restores them, the check fails, the reviewer objects, and session 3 finishes](docs/how-it-works.gif)
+
+<sub>A toy project with a script standing in for the AI; the nightshift output is real.</sub>
+
 ## Why
 
 Coding agents are good enough to work for hours, but the usual ways of running them are not:
@@ -182,8 +186,8 @@ nightshift config slack --webhook https://hooks.slack.com/services/... --test
    the goal, the definition of done, the latest check output, the time left and any messages from
    you. Its memory between sessions is a notes file it maintains itself. This keeps the agent
    sharp across many hours instead of drowning in one endless context.
-5. **Verify.** After each session nightshift commits the work, restores any protected file the
-   agent modified, and runs the checks. When all commands pass, a separate **reviewer session**
+5. **Verify.** After each session nightshift restores any protected file the agent modified,
+   commits the work, and runs the checks. When all commands pass, a separate **reviewer session**
    with a skeptical prompt judges the plain-word criteria. Its objections go to the next session.
 6. **Stop conditions.** The shift ends when everything passes, the budget (time, sessions or
    dollars) runs out, the agent changes nothing for several sessions (stalled), it reports that it
@@ -264,6 +268,8 @@ The report above is from a real Claude Code shift. It is a single HTML file with
 assets, so it can be attached, archived or opened offline.
 
 ## Dashboard
+
+![The dashboard: a shift's definition of done, its sessions, checks, diff and report](docs/dashboard.gif)
 
 `nightshift ui` opens a local dashboard at `http://localhost:7777`. It has no backend of its own:
 it reads the state of your shifts over SSH or kubectl, so there is nothing to deploy and nothing to
