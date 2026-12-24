@@ -31,7 +31,9 @@ Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your 
 | `tests/fake_kubectl.py` | A stand-in for `kubectl` whose pods are local processes, so the fast tests run whole shifts through `kube.py`. |
 | `nightshift/cli.py` | The command line. |
 | `nightshift/server.py`, `nightshift/ui/index.html` | The dashboard: a small JSON API and one HTML file. |
-| `docs/how-to-use.md` | The guide for new users. A test checks that its commands exist. |
+| `README.md` | One line per topic and a link. The detail lives in `docs/`. |
+| `docs/how-to-use.md` | The guide for new users. |
+| `docs/*.md` | One page per topic. A test checks that the commands and links in them and in the README exist. |
 | `docs/kubernetes-namespace.yaml` | Namespace, Role and NetworkPolicy for a team. Its verbs must cover `PERMISSIONS` in `kube.py`; a test compares them. |
 | `nightshift/demo/` | The toy project and scripted agent behind `nightshift demo`. |
 

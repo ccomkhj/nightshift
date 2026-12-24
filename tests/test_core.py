@@ -15,6 +15,7 @@ from nightshift import core, goal, server
 from nightshift.cli import build_parser, main
 
 REPO = Path(__file__).resolve().parent.parent
+DOCS = [REPO / "README.md", *sorted((REPO / "docs").glob("*.md"))]
 
 
 class CoreCase(unittest.TestCase):
@@ -247,10 +248,24 @@ class CoreCase(unittest.TestCase):
         for bad in ("../x", "spec.json", "iterations/1/agent.log", "workspace/.env", "/etc/passwd", "run.log/../../x"):
             self.assertFalse(server.FILE_RE.match(bad), bad)
 
+    def test_documentation_links_exist(self):
+        def anchors(path):
+            prose = re.sub(r"```.*?```", "", path.read_text(), flags=re.S)
+            return {re.sub(r"[^\w\- ]", "", h.lower()).strip().replace(" ", "-") for h in re.findall(r"^#+ (.+)$", prose, re.M)}
+        for path in DOCS:
+            for link in re.findall(r"\]\(([^)\s]+)\)", path.read_text()):
+                if re.match(r"[a-z]+:", link):
+                    continue
+                name, _, anchor = link.partition("#")
+                target = path.parent / name if name else path
+                with self.subTest(doc=path.name, link=link):
+                    self.assertTrue(target.exists())
+                    self.assertTrue(not anchor or anchor in anchors(target))
+
     def test_documented_commands_exist(self):
         seen = 0
-        for doc in ("docs/how-to-use.md", "README.md"):
-            text = (REPO / doc).read_text().replace("\\\n", " ")
+        for path in DOCS:
+            doc, text = path.name, path.read_text().replace("\\\n", " ")
             commands = [l for block in re.findall(r"```bash\n(.*?)```", text, re.S) for l in block.splitlines()]
             commands += [c for c in re.findall(r"`(nightshift [^`]+)`", text) if "..." not in c and "|" not in c]
             for line in commands:

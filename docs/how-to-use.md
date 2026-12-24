@@ -213,4 +213,4 @@ With `--manifest`, put the key into the Secret instead. `nightshift logs` shows 
 | You may not create ... in namespace | ask your cluster admin to apply [`kubernetes-namespace.yaml`](kubernetes-namespace.yaml) |
 | stalled, or blocked | read `nightshift report`, then `nightshift resume -m "your hint"` |
 
-Everything else, with all options: the [README](../README.md).
+All commands and options: the [reference](reference.md).
