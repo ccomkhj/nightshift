@@ -22,4 +22,6 @@ exactly what the boundary is:
 - **Not a hardened jail:** this is container isolation. It protects against mistakes, not against a
   determined attacker with a container escape. Do not point an agent at untrusted repositories
   on a machine that holds things you cannot afford to lose.
+- **What comes back:** the sandbox cannot choose the id of its shift or the branch that `nightshift pull` writes,
+  and the dashboard shows its report without running scripts in it.
 - **The dashboard** listens on `127.0.0.1` only and rejects cross-site requests.
