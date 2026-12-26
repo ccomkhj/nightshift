@@ -20,6 +20,7 @@ UI_FILE = core.PKG / "ui" / "index.html"
 FILE_RE = re.compile(r"^(run\.log|notes\.md|setup\.log|SUMMARY\.md|BLOCKED\.md|inbox\.jsonl|"
                      r"iterations/(\d{3}|final)/(agent|judge|summary)\.(log|prompt\.md)|"
                      r"iterations/\d{3}/(checks\.log|diff\.patch|summary\.md|verdict\.json))$")
+REPORT_POLICY = "sandbox; default-src 'none'; style-src 'unsafe-inline'"
 
 
 class Cache:
@@ -121,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, code, body, ctype="application/json"):
+    def send(self, code, body, ctype="application/json", headers=()):
         if not isinstance(body, (bytes, bytearray)):
             body = (json.dumps(body) if ctype == "application/json" else str(body)).encode("utf-8")
         self.send_response(code)
@@ -129,6 +130,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -171,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
                     text = machine_for(rid).read_file(rid, "report.html")
                     if not text.strip():
                         return self.send(404, "<p style='font-family:sans-serif;padding:24px'>The report is written when the shift ends.</p>", "text/html")
-                    return self.send(200, text, "text/html")
+                    return self.send(200, text, "text/html", [("Content-Security-Policy", REPORT_POLICY)])
             return self.send(404, {"error": "not found"})
         except NightshiftError as exc:
             return self.send(502, {"error": str(exc)})

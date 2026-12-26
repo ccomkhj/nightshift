@@ -190,7 +190,7 @@ def run_argv(argv, stdin=None, timeout=180, text=True, where="the machine", cwd=
 def finish_state(st, run_id, machine, alive, lost_reason=LOST, starting_ok=True):
     """Fill in what only the machine knows, and mark a shift whose sandbox died as lost.
     `starting_ok` says that a shift without a sandbox may simply not have started yet."""
-    st.setdefault("id", run_id)
+    st["id"] = run_id
     st.setdefault("status", "starting")
     st["machine"] = machine
     st["alive"] = alive
@@ -365,7 +365,7 @@ for d in %s; do
   id="${d%%/}"
   [ -f "$id/spec.json" ] || continue
   echo "@@run $id"
-  cat "$id/state.json" 2>/dev/null || echo '{}'
+  sed 's/^/ /' "$id/state.json" 2>/dev/null || echo '{}'
   echo
 done
 """
@@ -915,8 +915,8 @@ def remove(machine, run_id):
 def pull(machine, run_id, repo_dir="."):
     """Fetch the shift's branch into the local repository. Returns (branch, n_commits) or raises."""
     rec = registry_load(run_id) or {}
-    state = machine.get_state(run_id)
-    branch = state.get("branch") or rec.get("branch") or ("nightshift/" + run_id)
+    machine.get_state(run_id)  # raises if the shift is gone
+    branch = "nightshift/" + run_id
     repo = find_repo(repo_dir)
     if not repo:
         raise NightshiftError("Run this inside the git repository the shift was started from "
