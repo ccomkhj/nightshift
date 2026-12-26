@@ -254,6 +254,15 @@ class CoreCase(unittest.TestCase):
             (run_dir / "state.json").write_text(text)
             self.assertEqual([r["id"] for r in core.list_runs("local")[0]], ["real"], text)
 
+    def test_a_listing_does_not_follow_a_link_the_sandbox_made(self):
+        run_dir = core.home() / "sandboxes" / "real"
+        run_dir.mkdir(parents=True)
+        (run_dir / "spec.json").write_text("{}")
+        outside = Path(self.tmp.name) / "outside.json"
+        outside.write_text('{"goal": "a file of the machine"}')
+        (run_dir / "state.json").symlink_to(outside)
+        self.assertNotIn("goal", core.DockerMachine("local").get_state("real"))
+
     def test_a_listing_keeps_the_state_the_sandbox_wrote(self):
         run_dir = core.home() / "sandboxes" / "real"
         run_dir.mkdir(parents=True)

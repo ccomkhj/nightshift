@@ -74,6 +74,25 @@ class DockerShift(E2ECase):
     def test_demo_shift_end_to_end(self):
         self.demo_round_trip("local")
 
+    def test_links_in_a_sandbox_do_not_reach_files_of_the_machine(self):
+        outside = Path(self.home).resolve() / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("HOST FILE\n")
+        agent = ("cd /nightshift; ln -sfn {0}/secret.txt inbox.jsonl; ln -sfn {0}/secret.txt iterations/001/agent.log; "
+                 "mv workspace moved && ln -s {0} workspace; touch /workspace/done").format(outside)
+        self.cli("run", "Reach the machine", "--on", "local", "--image", IMAGE, "--no-repo", "--agent-cmd", agent,
+                 "--done-when", "test -f done", "--budget", "10m")
+        rid = self.wait_ended()["id"]
+        try:
+            self.assertNotIn("HOST FILE", self.cli("logs", "--session", "1"))
+            self.cli("tell", rid, "hello")
+            self.cli("resume", rid)
+            self.assertEqual(self.wait_ended()["status"], "succeeded", self.cli("logs"))
+            self.assertEqual({p.name: p.read_text() if p.is_file() else None for p in outside.iterdir()},
+                             {"secret.txt": "HOST FILE\n"})
+        finally:
+            self.cli("rm", rid)
+
 
 @unittest.skipUnless(os.environ.get("NIGHTSHIFT_E2E") and CONTEXT, "set NIGHTSHIFT_E2E=1 and NIGHTSHIFT_E2E_CONTEXT to run")
 class ClusterShift(E2ECase):
