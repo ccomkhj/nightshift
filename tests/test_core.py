@@ -7,7 +7,10 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -241,6 +244,61 @@ class CoreCase(unittest.TestCase):
 
     def test_local_listing_without_runs(self):
         self.assertEqual(core.DockerMachine("local").fetch_states(), {})
+
+    def test_the_sandbox_cannot_choose_the_id_of_its_shift(self):
+        run_dir = core.home() / "sandboxes" / "real"
+        run_dir.mkdir(parents=True)
+        for text in ('{"id": "real;touch pwned", "status": "failed"}',
+                     '{}\n@@run real;touch pwned\n{"status": "failed"}'):
+            (run_dir / "spec.json").write_text("{}")
+            (run_dir / "state.json").write_text(text)
+            self.assertEqual([r["id"] for r in core.list_runs("local")[0]], ["real"], text)
+
+    def test_a_listing_keeps_the_state_the_sandbox_wrote(self):
+        run_dir = core.home() / "sandboxes" / "real"
+        run_dir.mkdir(parents=True)
+        (run_dir / "spec.json").write_text("{}")
+        (run_dir / "state.json").write_text(json.dumps({"id": "real", "status": "succeeded", "goal": "a\nb"}, indent=1))
+        state = core.DockerMachine("local").get_state("real")
+        self.assertEqual((state["status"], state["goal"]), ("succeeded", "a\nb"))
+
+    def test_pull_writes_only_the_branch_of_the_shift(self):
+        def git(repo, cmd):
+            return subprocess.run("git -c user.name=t -c user.email=t@t " + cmd, shell=True, cwd=str(repo), check=True,
+                                  stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        mine, sandbox = Path(self.tmp.name) / "mine", Path(self.tmp.name) / "sandbox"
+        for repo, branch in ((mine, "work"), (sandbox, "nightshift/x")):
+            repo.mkdir()
+            git(repo, "init -q -b main")
+            git(repo, "commit -q --allow-empty -m %s" % repo.name)
+            git(repo, "checkout -q -b %s" % branch)
+
+        class Sandbox(core.Machine):
+            def get_state(self, run_id):
+                return {"branch": "main"}
+
+            def export_bundle(self, run_id, rng, image):
+                proc = subprocess.run(["git", "bundle", "create", "-", rng], cwd=str(sandbox),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return proc.returncode, proc.stdout, proc.stderr.decode()
+
+        self.assertEqual(core.pull(Sandbox("box"), "x", str(mine)), ("nightshift/x", 1))
+        self.assertEqual(git(mine, "log -1 --format=%s main"), "mine")
+        self.assertEqual(git(mine, "log -1 --format=%s nightshift/x"), "sandbox")
+
+    def test_the_dashboard_serves_a_report_without_the_rights_of_its_own_page(self):
+        machine = mock.Mock(read_file=mock.Mock(return_value="<h1>done</h1>"))
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/api/runs/x/report" % httpd.server_port
+        with mock.patch.object(server.Handler, "allowed_hosts", {"127.0.0.1"}), \
+                mock.patch.object(server, "machine_for", return_value=machine), urllib.request.urlopen(url) as res:
+            self.assertEqual(res.read(), b"<h1>done</h1>")
+            policy = [d.split() for d in (res.headers["Content-Security-Policy"] or "").split(";")]
+        self.assertIn(["sandbox"], policy)
+        self.assertIn(["default-src", "'none'"], policy)
 
     def test_file_whitelist(self):
         for ok in ("run.log", "notes.md", "iterations/003/agent.log", "iterations/012/diff.patch", "iterations/final/summary.log"):
