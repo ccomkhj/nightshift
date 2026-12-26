@@ -24,4 +24,6 @@ exactly what the boundary is:
   on a machine that holds things you cannot afford to lose.
 - **What comes back:** the sandbox cannot choose the id of its shift or the branch that `nightshift pull` writes,
   and the dashboard shows its report without running scripts in it.
+  On a Docker machine, files of the run directory are opened only inside a container, so a link that the agent
+  makes there leads nowhere on the machine.
 - **The dashboard** listens on `127.0.0.1` only and rejects cross-site requests.

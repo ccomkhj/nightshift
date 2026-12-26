@@ -594,10 +594,6 @@ class KubeMachine(Machine):
     def remove(self, run_id):
         self.delete(["job,pod,secret,configmap,pvc", "-l", LABEL + "=" + run_id], wait=False)
 
-    def export_bundle(self, run_id, rng, image):
-        return self.sh(run_id, "git -c safe.directory=* -C workspace bundle create - %s" % shlex.quote(rng),
-                       timeout=900, text=False)
-
 
 def current_context():
     rc, out, err = core.run_argv(["kubectl", "config", "current-context"], timeout=20)

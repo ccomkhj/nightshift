@@ -286,7 +286,7 @@ class CoreCase(unittest.TestCase):
             def get_state(self, run_id):
                 return {"branch": "main"}
 
-            def export_bundle(self, run_id, rng, image):
+            def export_bundle(self, run_id, rng):
                 proc = subprocess.run(["git", "bundle", "create", "-", rng], cwd=str(sandbox),
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 return proc.returncode, proc.stdout, proc.stderr.decode()

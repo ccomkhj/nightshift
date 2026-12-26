@@ -272,10 +272,6 @@ class Machine:
         """Delete the sandbox and the run directory."""
         raise NotImplementedError
 
-    def export_bundle(self, run_id, rng, image):
-        """A git bundle of `rng` from the workspace: (returncode, bytes, stderr)."""
-        raise NotImplementedError
-
     # ---- the same on every backend ------------------------------------------
 
     def reject(self, opts, *names):
@@ -313,6 +309,11 @@ class Machine:
         line = json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "text": text.strip()}) + "\n"
         self.sh_must(run_id, "cat >> inbox.jsonl", "Sending the message", stdin=line.encode())
 
+    def export_bundle(self, run_id, rng):
+        """A git bundle of `rng` from the workspace: (returncode, bytes, stderr)."""
+        return self.sh(run_id, "git -c safe.directory=* -C workspace bundle create - %s" % shlex.quote(rng),
+                       timeout=900, text=False)
+
     def pull_archive(self, run_id, dest):
         rc, data, err = self.sh(run_id, "tar -C workspace -czf - .", timeout=900, text=False)
         if rc != 0:
@@ -341,6 +342,7 @@ class Machine:
 # state.json is written with one space of indentation, so this matches the status of the shift, not of a session.
 # RESUME exists until the runner has taken note of it: until then the status is that of the previous end.
 FOLLOW_SCRIPT = r"""{ tail -n 200 -F run.log 2>/dev/null & t=$!
+trap 'kill $t; exit 130' INT TERM
 while kill -0 $t 2>/dev/null && { [ -f RESUME ] || ! grep -qE '^ "status": "(%s)"' state.json 2>/dev/null; }; do sleep 2; done
 sleep 1; kill $t 2>/dev/null; true; }""" % "|".join(TERMINAL)
 
@@ -357,18 +359,23 @@ else echo "docker=missing"; fi
 echo "docker_version=$( (docker --version | sed 's/Docker version \([^,]*\).*/\1/') 2>/dev/null)"
 """
 
+# tar stores a link as a link, so the state of a shift cannot be another file of the machine
 LIST_SCRIPT = r"""
 cd "$BASE" 2>/dev/null || exit 0
-echo "@@containers"
-$DOCKER ps --filter label=nightshift.run --format '{{.Label "nightshift.run"}}' 2>/dev/null
+$DOCKER ps --filter label=nightshift.run --format 'alive {{.Label "nightshift.run"}}' 2>/dev/null
+set --
 for d in %s; do
-  id="${d%%/}"
-  [ -f "$id/spec.json" ] || continue
-  echo "@@run $id"
-  sed 's/^/ /' "$id/state.json" 2>/dev/null || echo '{}'
-  echo
+  [ -f "${d}spec.json" ] || continue
+  echo "run ${d%%/}"
+  [ -e "${d}state.json" ] && set -- "$@" "${d}state.json"
 done
+echo "@@states"
+[ $# = 0 ] || COPYFILE_DISABLE=1 tar -cf - "$@" 2>/dev/null || true
 """
+
+# The agent can write to its run directory. The second mount makes `workspace` in it a mount point, which the
+# agent cannot replace with a link that Docker would follow the next time it starts the sandbox.
+MOUNTS = '-v "$RUN":/nightshift -v "$RUN/workspace":/nightshift/workspace -v "$RUN/workspace":/workspace'
 
 START_SCRIPT = r"""set -e
 RUN="$BASE/{id}"
@@ -378,7 +385,7 @@ tar -x -C "$RUN" -f -
 ( umask 077; mv "$RUN/.env.upload" "$BASE/{id}.env" )
 RUN="$(cd "$RUN" && pwd)"
 $DOCKER run -d --name nightshift-{id} --init --restart on-failure:3 --label nightshift.run={id} \
-  --env-file "$BASE/{id}.env" -v "$RUN":/nightshift -v "$RUN/workspace":/workspace -w /workspace \
+  --env-file "$BASE/{id}.env" {mounts} -w /workspace \
   {extra} {image} python3 /nightshift/runner.py >/dev/null
 """
 
@@ -391,11 +398,11 @@ fi
 rm -f "$RUN.env"
 """
 
-EXPORT_SCRIPT = r"""if $DOCKER ps --format '{{{{.Names}}}}' | grep -qx nightshift-{id}; then
-  $DOCKER exec nightshift-{id} {git}
-else
-  $DOCKER run --rm -v "$BASE/{id}/workspace":/workspace {image} {git}
-fi"""
+# The agent can put links into the run directory. In a container of its own they lead nowhere on the machine.
+IO_SCRIPT = r"""IMAGE=$($DOCKER inspect -f '{{{{.Image}}}}' nightshift-{id}) || exit 1
+RUN="$BASE/{id}"
+exec $DOCKER run --rm -i --init --network none --user "$(id -u):$(id -g)" {mounts} -w /nightshift \
+  --entrypoint bash "$IMAGE" -c {script}"""
 
 
 class DockerMachine(Machine):
@@ -527,63 +534,47 @@ class DockerMachine(Machine):
             extra.append("--memory=%d" % parse_size(opts["memory"]))
         if opts.get("gpus"):
             extra += ["--gpus", str(opts["gpus"])]
-        script = START_SCRIPT.format(id=run_id, extra=" ".join(shlex.quote(a) for a in extra), image=shlex.quote(image))
+        script = START_SCRIPT.format(id=run_id, mounts=MOUNTS, extra=" ".join(shlex.quote(a) for a in extra), image=shlex.quote(image))
         with open(str(upload), "rb") as fh:
             self.must(script, "Starting the sandbox", stdin=fh, timeout=1800)
 
     def fetch_states(self, run_id=None):
         pattern = shlex.quote(run_id) + "/" if run_id else "*/"
-        rc, out, err = self.run(LIST_SCRIPT % pattern, timeout=45)
+        rc, out, err = self.run(LIST_SCRIPT % pattern, timeout=45, text=False)
         if rc != 0:
             raise NightshiftError("Cannot reach machine '%s': %s" % (self.name, err.strip()[-300:]))
-        alive, states, current, buf = set(), {}, None, []
-
-        def flush():
-            if current is None or current == "@containers":
-                return
-            try:
-                st = json.loads("\n".join(buf) or "{}")
-            except ValueError:
-                st = {}
-            states[current] = finish_state(st, current, self.name, current in alive)
-
-        for line in out.splitlines():
-            if line == "@@containers":
-                current = "@containers"
-            elif line.startswith("@@run "):
-                flush()
-                current, buf = line[6:].strip(), []
-            elif current == "@containers":
-                if line.strip():
-                    alive.add(line.strip())
-            elif current:
-                buf.append(line)
-        flush()
-        return states
+        head, _, archive = out.partition(b"@@states\n")
+        words = [line.split(" ", 1) for line in head.decode().splitlines()]
+        alive = {rid for word, rid in words if word == "alive"}
+        states = {rid: {} for word, rid in words if word == "run"}
+        if archive:
+            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+                for member in tar:
+                    if member.isreg():
+                        try:
+                            states[member.name.split("/")[0]] = json.loads(tar.extractfile(member).read())
+                        except ValueError:
+                            pass
+        return {rid: finish_state(st, rid, self.name, rid in alive) for rid, st in states.items()}
 
     def sh_argv(self, run_id, script, tty=False):
-        return self.argv('cd "$BASE"/%s && %s' % (shlex.quote(run_id), script), tty)
+        return self.argv(IO_SCRIPT.format(id=run_id, mounts=MOUNTS, script=shlex.quote(script)), tty)
 
     def shell_argv(self, run_id):
         return self.argv("$DOCKER exec -it -w /workspace nightshift-%s bash" % run_id, tty=True)
 
     def stop(self, run_id):
-        self.must('touch "$BASE"/%s/STOP; $DOCKER stop -t 90 nightshift-%s >/dev/null 2>&1 || true' % (run_id, run_id),
-                  "Stopping the shift", timeout=150)
+        self.sh_must(run_id, "touch STOP", "Stopping the shift")
+        self.must("$DOCKER stop -t 90 nightshift-%s >/dev/null 2>&1 || true" % run_id, "Stopping the shift", timeout=150)
 
     def resume(self, run_id, add="2h", opts=None):
         self.reject(opts, "cpu", "memory", "gpus", "storage", "env")
         req = json.dumps({"add_seconds": parse_duration(add)})
-        self.must('cat > "$BASE"/%s/RESUME && rm -f "$BASE"/%s/STOP && $DOCKER start nightshift-%s >/dev/null'
-                  % (run_id, run_id, run_id), "Resuming the shift", stdin=req.encode())
+        self.sh_must(run_id, "cat > RESUME && rm -f STOP", "Resuming the shift", stdin=req.encode())
+        self.must("$DOCKER start nightshift-%s >/dev/null" % run_id, "Resuming the shift")
 
     def remove(self, run_id):
         self.must(REMOVE_SCRIPT.format(id=shlex.quote(run_id)), "Removing the shift", timeout=300)
-
-    def export_bundle(self, run_id, rng, image):
-        git = "git -c safe.directory=* -C /workspace bundle create - %s" % shlex.quote(rng)
-        script = EXPORT_SCRIPT.format(id=run_id, git=git, image=shlex.quote(image or "nightshift-sandbox"))
-        return self.run(script, timeout=900, text=False)
 
 
 def control_dir():
@@ -926,7 +917,7 @@ def pull(machine, run_id, repo_dir="."):
                                stderr=subprocess.DEVNULL).returncode != 0:
         base = None  # a different clone: fetch full history
     rng = "%s..%s" % (base, branch) if base else branch
-    rc, data, err = machine.export_bundle(run_id, rng, rec.get("image"))
+    rc, data, err = machine.export_bundle(run_id, rng)
     if rc != 0:
         if "empty bundle" in err:
             return branch, 0

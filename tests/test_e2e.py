@@ -85,7 +85,7 @@ class DockerShift(E2ECase):
         rid = self.wait_ended()["id"]
         try:
             self.assertNotIn("HOST FILE", self.cli("logs", "--session", "1"))
-            self.cli("tell", rid, "hello")
+            subprocess.run([sys.executable, "-m", "nightshift", "tell", "hello", "--id", rid], env=self.env)  # may refuse
             self.cli("resume", rid)
             self.assertEqual(self.wait_ended()["status"], "succeeded", self.cli("logs"))
             self.assertEqual({p.name: p.read_text() if p.is_file() else None for p in outside.iterdir()},
