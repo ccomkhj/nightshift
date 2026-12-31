@@ -12,6 +12,9 @@ exactly what the boundary is:
   that text says, so read an issue first if a stranger could have written it.
 - **Your repository:** the agent cannot push anywhere. Its work stays on a branch in the sandbox
   until *you* run `nightshift pull`, review the diff and merge.
+- **Pull requests:** `nightshift pull --pr` pushes from your computer with your login, before anyone has read the
+  diff. The CI of your repository then runs the agent's code, including workflow files it changed, with whatever
+  secrets CI gives to a pushed branch. If that is too much, use plain `pull` and push after your review.
 - **Network:** the sandbox has outbound network access by default, because the agent must reach
   its API and usually a package index. Restrict it with `--docker-arg=--network=...` if you need to.
 - **On a cluster:** the pod has no service account token, so the agent cannot talk to the
