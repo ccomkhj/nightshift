@@ -329,6 +329,35 @@ class FakeClusterCase(unittest.TestCase):
         self.assertEqual(self.wait_for(rid, core.TERMINAL)["status"], "succeeded")
         self.assertNotIn("renewed-4711", (self.kube_dir / "calls.log").read_text())   # no credentials in process arguments
 
+    def test_check_finds_a_cluster_that_is_too_old(self):
+        for version, fine in (("v1.30.9", False), ("v1.30.14-eks-609cc31", False), ("v1.9.0", False), ("1.29+", False), ("v1.31.0", True),
+                              ("v1.36.7-eks-609cc31", True), ("v1.33.4+k3s1", True), ("v2.0.0", True)):
+            (self.kube_dir / "server-version").write_text(version)
+            info = self.m.check()
+            self.assertEqual((info["ok"], version in info["status"]), (fine, True), info)
+            self.assertEqual("1.31" in info["hint"], not fine)
+        (self.kube_dir / "server-version").write_text("v1.30.9")
+        rc, _, err = self.cli_split("run", "--on", "big", "--no-repo", "--agent-cmd", "true", "--goal", "x")
+        self.assertEqual(rc, 1)
+        self.assertIn("too old", err)
+        self.assertEqual(json.loads(self.cli("ls", "--json")), [])
+
+    def test_check_finds_a_cluster_where_no_volume_can_be_created(self):
+        for classes, configured, status in (
+                ('{"gp2": false, "gp3": false}', None, "no default StorageClass"), ('{"gp2": true, "gp3": false}', "gp4", "gp4 does not exist"),
+                ("{}", None, "no default StorageClass"), ('{"gp2": false, "gp3": true}', None, None), ('{"gp2": false}', "gp2", None),
+                ("", None, None), ("", "gp4", None)):                       # may not be listed: nothing to say
+            with self.subTest(classes=classes, configured=configured):
+                (self.kube_dir / "storage-classes").write_text(classes)
+                self.configure(storage_class=configured)
+                info = self.m.check()
+                self.assertEqual(info["ok"], status is None, info)
+                if status:
+                    self.assertIn(status, info["status"])
+                    for name in json.loads(classes):
+                        self.assertIn(name, info["hint"])
+                    self.assertTrue(info["hint"])
+
     def configure(self, **entry):
         """Change the cluster's entry in config.json."""
         cfg = core.load_config()

@@ -44,6 +44,7 @@ ANN_STATE = "nightshift.dev/state"   # on the PVC: compact state of a shift whos
 DEFAULT_SIZE = {"cpu": "2", "memory": "8Gi", "storage": "20Gi"}
 DEFAULT_IMAGE_REPO = "ghcr.io/ccomkhj/nightshift-sandbox"
 GPU_RESOURCE = "nvidia.com/gpu"
+MIN_VERSION = (1, 31)
 START_TIMEOUT = 1800               # a new node, a volume and a large image can take a while
 IO_TTL = 900                       # an io pod ends by itself after this many seconds
 NO_POD = "the pod is being created"
@@ -372,6 +373,12 @@ class KubeMachine(Machine):
             if denied:
                 res.update(ok=False, status="You may not %s in namespace %s" % (", ".join(denied), self.namespace),
                            hint="have an admin apply https://github.com/ccomkhj/nightshift/blob/main/docs/kubernetes-namespace.yaml")
+        number = re.match(r"v?(\d+)\.(\d+)", version)
+        if res["ok"] and number and tuple(map(int, number.groups())) < MIN_VERSION:
+            res.update(ok=False, status="Kubernetes %s is too old" % version,
+                       hint="have an admin upgrade the cluster to Kubernetes %d.%d or newer" % MIN_VERSION)
+        if res["ok"]:
+            res.update(self.check_storage_class())
         rc, out, _ = self.kubectl(["get", "nodes", "-o", "json"], timeout=30)  # optional: many users may not list nodes
         if rc == 0:
             nodes = [n["status"].get("allocatable") or {} for n in json.loads(out).get("items", [])]
@@ -379,6 +386,24 @@ class KubeMachine(Machine):
             facts.append("%d nodes now%s" % (len(nodes), ", %d GPUs" % gpus if gpus else ""))
         res["facts"] = ", ".join(facts)
         return res
+
+    def check_storage_class(self):
+        """What check() must add when no volume can be created: without its class, a shift waits forever."""
+        rc, out, _ = self.kubectl(["get", "storageclasses", "-o", "json"], timeout=30)
+        if rc != 0:   # they belong to the whole cluster: many users may not list them
+            return {}
+        classes = {c["metadata"]["name"]: c["metadata"].get("annotations") or {} for c in json.loads(out).get("items", [])}
+        if self.storage_class in classes:
+            return {}
+        if self.storage_class:
+            status = "StorageClass %s does not exist" % self.storage_class
+        elif any(k.endswith("/is-default-class") and v == "true" for ann in classes.values() for k, v in ann.items()):
+            return {}
+        else:
+            status = "The cluster has no default StorageClass"
+        hint = ("register the cluster again with one of its classes (%s): --storage-class of `cluster add`, or \"storage_class\" "
+                "in the file for `cluster join`" % ", ".join(sorted(classes))) if classes else "have an admin create a StorageClass"
+        return {"ok": False, "status": status, "hint": hint}
 
     def sandbox_size(self, opts, base=None):
         """Validated {"cpu", "memory", "gpus", "pod_patch"} from options, cluster defaults and built-in defaults.

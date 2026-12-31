@@ -9,6 +9,8 @@ tests/test_e2e.py on a kind cluster does that.
 Knobs, as files in $FAKE_KUBE_DIR:
   hold-pods     new shift pods stay Pending (no node yet)
   refuse-pods   a policy or quota forbids new pods; the file holds the message
+  server-version    what the server says it is (default v1.31.0-fake)
+  storage-classes   a JSON object of name: is it the default (default {"standard": true}); empty: the user may not list them
 """
 import base64
 import fcntl
@@ -31,6 +33,10 @@ def load():
 
 def save(db):
     DB.write_text(json.dumps(db, indent=1))
+
+
+def knob(name, default):
+    return (ROOT / name).read_text() if (ROOT / name).exists() else default
 
 
 def vol(claim):
@@ -174,7 +180,7 @@ def main(argv):
     db = reconcile(refresh(load()))
     try:
         if verb == "version":
-            print(json.dumps({"serverVersion": {"gitVersion": "v1.31.0-fake"}}))
+            print(json.dumps({"serverVersion": {"gitVersion": knob("server-version", "v1.31.0-fake")}}))
         elif verb == "auth":
             return 0
         elif verb == "config":
@@ -184,6 +190,13 @@ def main(argv):
         elif verb == "get" and args[1] == "events":
             refuse = ROOT / "refuse-pods"
             print(json.dumps({"items": [{"message": "Error creating: " + refuse.read_text()}] if refuse.exists() else []}))
+        elif verb == "get" and args[1] == "storageclasses":
+            classes = knob("storage-classes", '{"standard": true}')
+            if not classes:
+                sys.stderr.write("Error from server (Forbidden): storageclasses.storage.k8s.io is forbidden\n")
+                return 1
+            print(json.dumps({"items": [{"metadata": {"name": name, "annotations": {
+                "storageclass.kubernetes.io/is-default-class": json.dumps(default)}}} for name, default in json.loads(classes).items()]}))
         elif verb == "get" and args[1] == "nodes":
             print(json.dumps({"items": []}))
         elif verb == "get":
