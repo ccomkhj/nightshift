@@ -144,6 +144,35 @@ class ClusterShift(E2ECase):
         self.cli("rm", st["id"])
         self.assertEqual(self.kubectl("-n", self.NAMESPACE, "get", "configmaps", "-l", "nightshift.run", "-o", "name").strip(), "")
 
+    def test_a_joined_cluster_shapes_every_shift(self):
+        self.add_cluster()   # makes the namespace
+        profile = Path(self.home) / "team.json"
+        profile.write_text(json.dumps({
+            "name": "e2e", "context": CONTEXT, "namespace": self.NAMESPACE, "image": IMAGE, "size": {"cpu": "0.5", "memory": "512m", "storage": "1g"},
+            "env": {"CLAUDE_CODE_USE_BEDROCK": "1", "NOTE": "$(CLAUDE_CODE_USE_BEDROCK) $$ \u00fc"}, "pod_patch": {"container": {"env": [{"name": "PATCHED", "value": "yes"}]}}}))
+        self.cli("cluster", "join", str(profile))
+        (Path(self.home) / "env").write_text("CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-personal\n")
+        self.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="user.email", GIT_CONFIG_VALUE_0="ada@example.com")
+        test = "[ -z \"$CLAUDE_CODE_OAUTH_TOKEN\" ] && [ \"$CLAUDE_CODE_USE_BEDROCK $PATCHED $NOTE\" = '1 yes $(CLAUDE_CODE_USE_BEDROCK) $$ \u00fc' ] && touch done.txt"
+        rid = self.run_agent("Look around", test, "--max-sessions", "1")
+        self.assertEqual(self.wait_ended(rid)["status"], "succeeded", self.cli("logs", rid))
+        self.assertEqual(self.status(rid)["owner"], "ada")
+        found = lambda: sorted(set(self.kubectl("-n", self.NAMESPACE, "get", "secret,pvc,configmap,job,pod", "-l", "nightshift.owner=ada",
+                                                "-o", "jsonpath={range .items[*]}{.kind}{'\\n'}{end}").split()))
+        self.assertEqual(found(), ["Job", "PersistentVolumeClaim", "Pod", "Secret"])
+        secret = json.loads(self.kubectl("-n", self.NAMESPACE, "get", "secret", "nightshift-" + rid, "-o", "json"))
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", secret["data"])
+
+        # the same from a manifest, in a namespace that has no Secret for it
+        proc = subprocess.run([sys.executable, "-m", "nightshift", "run", "Look again", "--no-repo", "--agent-cmd", test, "-d", "test -f done.txt",
+                               "--max-sessions", "1", "--manifest"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        self.kubectl("create", "-f", "-", stdin=proc.stdout)
+        rid = [r["id"] for r in json.loads(self.cli("ls", "--json")) if r["id"] != rid][0]
+        self.addCleanup(lambda: self.cli("rm", rid))
+        self.assertEqual(self.wait_ended(rid)["status"], "succeeded", self.cli("logs", rid))
+        self.assertIn("ConfigMap", found())
+
     def test_a_drained_node_does_not_end_the_shift(self):
         self.add_cluster()
         rid = self.run_agent("Survive", '[ "$NIGHTSHIFT_SESSION" = 1 ] && { echo half > half.txt; sleep 600; }; cp half.txt done.txt')
