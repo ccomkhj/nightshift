@@ -65,8 +65,13 @@ def progress(st):
 # machine
 # ----------------------------------------------------------------------------
 
-def register(cfg, machine, make_default):
+def register(cfg, machine, args):
     """Probe a machine or cluster, print what was found and save it."""
+    old, new = cfg["machines"].get(machine.name), machine.to_dict()
+    if old and old != new and not args.replace:
+        lines = ["  %s: %s -> %s" % (k, json.dumps(old.get(k)), json.dumps(new.get(k))) for k in sorted({**old, **new}) if old.get(k) != new.get(k)]
+        raise NightshiftError("'%s' is registered already, and this would change its settings:\n%s\nRepeat the command with --replace, "
+                              "or choose another name." % (machine.name, "\n".join(lines)))
     info = machine.check()
     ok("Reachable (%s)" % info["facts"])
     if info["ok"]:
@@ -74,8 +79,8 @@ def register(cfg, machine, make_default):
     else:
         print("  %s %s" % (red("✗"), info["status"]))
         print("\n  Fix it with:  " + bold(info["hint"]))
-    cfg["machines"][machine.name] = machine.to_dict()
-    if make_default or not cfg.get("default_machine"):
+    cfg["machines"][machine.name] = new
+    if args.default or not cfg.get("default_machine"):
         cfg["default_machine"] = machine.name
     core.save_config(cfg)
     print("\n%s registered%s." % (bold(machine.name), " (default)" if cfg["default_machine"] == machine.name else ""))
@@ -92,7 +97,7 @@ def cmd_machine(args):
     if args.action == "add":
         check_name(args.name)
         print("Checking %s ..." % bold(args.dest))
-        register(cfg, core.DockerMachine(args.name, dest=args.dest, port=args.port, identity=args.identity), args.default)
+        register(cfg, core.DockerMachine(args.name, dest=args.dest, port=args.port, identity=args.identity), args)
     elif args.action == "ls":
         if not cfg["machines"]:
             print("Nothing registered yet. Add a machine:  nightshift machine add NAME user@host\n"
@@ -181,7 +186,7 @@ def cmd_cluster(args):
         rc, _, err = m.kubectl(["create", "namespace", m.namespace])
         if rc != 0 and "AlreadyExists" not in err:
             raise NightshiftError("Could not create namespace %s:\n%s" % (m.namespace, err.strip()))
-    register(cfg, m, args.default)
+    register(cfg, m, args)
 
 
 # ----------------------------------------------------------------------------
@@ -522,13 +527,17 @@ quick start:
 
     m = sub.add_parser("machine", help="register and check machines")
     ms = m.add_subparsers(dest="action", metavar="<action>")
+
+    def registering(sp):
+        sp.add_argument("--default", action="store_true", help="make this the default machine")
+        sp.add_argument("--replace", action="store_true", help="drop the settings this name is registered with")
     ms.required = True
     a = ms.add_parser("add", help="register a machine you can already SSH into")
     a.add_argument("name", help="a short name you choose, e.g. gpu-box")
     a.add_argument("dest", help="SSH destination: user@host or a Host alias from ~/.ssh/config")
     a.add_argument("-p", "--port", type=int)
     a.add_argument("-i", "--identity", help="private key file (optional; your ssh config and agent are used otherwise)")
-    a.add_argument("--default", action="store_true", help="make this the default machine")
+    registering(a)
     ms.add_parser("ls", help="list machines")
     a = ms.add_parser("rm", help="forget a machine")
     a.add_argument("name")
@@ -556,10 +565,10 @@ quick start:
     a.add_argument("--memory", help="default memory per sandbox (default 8Gi)")
     a.add_argument("--storage", help="default workspace volume size (default 20Gi)")
     a.add_argument("--gpu-resource", help="resource name of a GPU (default nvidia.com/gpu)")
-    a.add_argument("--default", action="store_true", help="make this the default machine")
+    registering(a)
     a = ks.add_parser("join", help="register a cluster from a file that your team shares")
     a.add_argument("file", metavar="FILE", help="JSON that describes the cluster (see docs/kubernetes.md)")
-    a.add_argument("--default", action="store_true", help="make this the default machine")
+    registering(a)
     k.set_defaults(func=cmd_cluster)
 
     s = sub.add_parser("login", help="use your Claude subscription for shifts (once)")

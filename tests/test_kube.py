@@ -457,14 +457,19 @@ class TeamClusterCase(FakeCluster):
         saved = core.load_config()
         self.assertEqual(saved["default_machine"], "big")                    # the first one stays the default
         self.assertLessEqual({k: v for k, v in team.items() if k != "name"}.items(), saved["machines"]["team"].items())
-        self.cli("cluster", "join", "--default", self.profile({"name": "team", "context": "other", "image": None}))
+        other = self.profile({"name": "team", "context": "other", "image": None})
+        out = self.cli("cluster", "join", other, ok=False)                   # never silently: the team's settings would be gone
+        self.assertIn("--replace", out)
+        self.assertIn("nightshift-bedrock", out)
+        self.assertEqual(core.get_machine("team").context, "team-ctx")
+        self.cli("cluster", "join", "--default", "--replace", other)
         saved = core.load_config()
         self.assertEqual((saved["default_machine"], saved["machines"]["team"]["context"], saved["machines"]["team"]["env"]), ("team", "other", {}))
 
         # and from there, a shift needs nothing but `run`
         self.bedrock_cluster()
         (core.home() / "env").unlink()
-        self.cli("cluster", "join", self.profile(team))
+        self.cli("cluster", "join", "--replace", self.profile(team))
         self.cli("run", "Look around", "--no-repo", "--done-when", "grep -q bedrock=1 seen.txt")
         self.m = core.get_machine("team")
         rid = core.find_run()[1]

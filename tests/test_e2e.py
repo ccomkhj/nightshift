@@ -12,6 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
+from nightshift import kube
+
 REPO = Path(__file__).resolve().parent.parent
 IMAGE = os.environ.get("NIGHTSHIFT_E2E_IMAGE", "python:3.12")
 CONTEXT = os.environ.get("NIGHTSHIFT_E2E_CONTEXT")
@@ -150,7 +152,7 @@ class ClusterShift(E2ECase):
         profile.write_text(json.dumps({
             "name": "e2e", "context": CONTEXT, "namespace": self.NAMESPACE, "image": IMAGE, "size": {"cpu": "0.5", "memory": "512m", "storage": "1g"},
             "env": {"CLAUDE_CODE_USE_BEDROCK": "1", "NOTE": "$(CLAUDE_CODE_USE_BEDROCK) $$ \u00fc"}, "pod_patch": {"container": {"env": [{"name": "PATCHED", "value": "yes"}]}}}))
-        self.cli("cluster", "join", str(profile))
+        self.cli("cluster", "join", "--replace", str(profile))
         (Path(self.home) / "env").write_text("CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-personal\n")
         self.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="user.email", GIT_CONFIG_VALUE_0="ada@example.com")
         test = "[ -z \"$CLAUDE_CODE_OAUTH_TOKEN\" ] && [ \"$CLAUDE_CODE_USE_BEDROCK $PATCHED $NOTE\" = '1 yes $(CLAUDE_CODE_USE_BEDROCK) $$ \u00fc' ] && touch done.txt"
@@ -246,6 +248,69 @@ class ClusterShift(E2ECase):
                        "--cpu", "0.5", "--memory", "512m", "--storage", "1g")
         self.assertNotIn("may not", out)
         self.demo_round_trip("team")
+
+
+@unittest.skipUnless(os.environ.get("NIGHTSHIFT_E2E") and CONTEXT, "set NIGHTSHIFT_E2E=1 and NIGHTSHIFT_E2E_CONTEXT to run")
+class AdminFiles(unittest.TestCase):
+    """docs/kubernetes-*.yaml, as an admin applies them."""
+    NAMESPACE = "nightshift-e2e-%d-admin" % os.getpid()
+
+    @classmethod
+    def setUpClass(cls):
+        cls.addClassCleanup(cls.kubectl, "delete", "namespace", cls.NAMESPACE, "--ignore-not-found")
+        for name in ("kubernetes-namespace.yaml", "kubernetes-cleanup.yaml"):
+            text = (REPO / "docs" / name).read_text().replace("namespace: nightshift\n", "namespace: %s\n" % cls.NAMESPACE).replace(
+                "kind: Namespace\nmetadata:\n  name: nightshift\n", "kind: Namespace\nmetadata:\n  name: %s\n" % cls.NAMESPACE)
+            cls.kubectl("apply", "-f", "-", stdin=text)
+        cls.machine = kube.KubeMachine("e2e", context=CONTEXT, namespace=cls.NAMESPACE)
+
+    @staticmethod
+    def kubectl(*args, stdin=None):
+        proc = subprocess.run(["kubectl", "--context", CONTEXT, *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        if proc.returncode:
+            raise AssertionError(proc.stderr)
+        return proc.stdout
+
+    def inside(self, *args, **kw):
+        return self.kubectl("-n", self.NAMESPACE, *args, **kw)
+
+    def start(self, run_id, command):
+        """A shift as kube.py makes it, whose sandbox runs `command` instead of the runner."""
+        opts = {"cpu": "0.1", "memory": "64m", "storage": "100m", "pod_patch": {"container": {"command": ["sh", "-c", command]}}}
+        size = dict(self.machine.sandbox_size(opts), image="python:3.12-slim")
+        self.machine.create(self.machine.objects(run_id, size, {"A": "b"}, opts), "Starting")
+
+    def test_the_limits_admit_a_shift_and_refuse_one_that_is_too_big(self):
+        def ask(**opts):
+            size = dict(self.machine.sandbox_size(opts), image="x")
+            self.machine.preflight("a-1", size, self.machine.objects("a-1", size, {}, opts))
+        ask()
+        ask(cpu="32", memory="128g", storage="500g", gpus="2")
+        for opts, reason in (({"cpu": "33"}, "maximum cpu"), ({"memory": "129g"}, "maximum memory"),
+                             ({"storage": "501g"}, "maximum storage"), ({"gpus": "3"}, "exceeded quota")):
+            with self.subTest(opts), self.assertRaisesRegex(kube.NightshiftError, reason):
+                ask(**opts)
+        io = kube.io_manifest("a-1", dict(self.machine.sandbox_size({"gpus": "1"}), image="x"), self.machine)
+        self.machine.create([io], "Reading", dry_run=True)
+
+    def test_the_cleanup_deletes_what_ended_and_keeps_what_runs(self):
+        self.start("ended-1", "true")
+        self.start("running-1", "sleep 600")
+        self.inside("wait", "--for=condition=complete", "job/nightshift-ended-1", "--timeout=180s")
+        self.inside("wait", "--for=condition=ready", "pod", "-l", "nightshift.run=running-1", "--timeout=180s")
+        self.inside("create", "job", "keeps", "--from=cronjob/nightshift-cleanup")
+        self.inside("wait", "--for=condition=complete", "job/keeps", "--timeout=180s")
+        self.assertEqual(self.inside("logs", "job/keeps"), "deleted 0 shift(s) that ended more than 14 days ago\n")
+        self.inside("set", "env", "cronjob/nightshift-cleanup", "KEEP_DAYS=0")
+        self.inside("create", "job", "deletes", "--from=cronjob/nightshift-cleanup")
+        self.inside("wait", "--for=condition=complete", "job/deletes", "--timeout=180s")
+        self.assertRegex(self.inside("logs", "job/deletes"), r"^deleting shift ended-1, .*\ndeleted 1 shift\(s\)")
+        for what in (["pvc/nightshift-ended-1"], ["pod", "-l", "nightshift.run=ended-1"]):
+            self.inside("wait", "--for=delete", *what, "--timeout=60s")
+        everything = ["get", "pvc,job,secret,pod", "-o", "name", "-l"]
+        self.assertEqual(self.inside(*everything, "nightshift.run=ended-1"), "")
+        self.assertEqual(len(self.inside(*everything, "nightshift.run=running-1").split()), 4)
+        self.assertEqual(self.inside("get", "pod", "-l", "nightshift.run=running-1", "-o", "jsonpath={.items[0].status.phase}"), "Running")
 
 
 if __name__ == "__main__":

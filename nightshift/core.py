@@ -26,17 +26,18 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from .sandbox import runner   # what both sides of the sandbox must agree on is defined there: it is copied alone
+
 PKG = Path(__file__).resolve().parent
-TERMINAL = ("succeeded", "out_of_budget", "stalled", "blocked", "stopped", "failed")
+TERMINAL = runner.TERMINAL
 LOST = "the sandbox is not running (try `nightshift resume`)"
 
-CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # the user's Claude subscription, see login.py
+CLAUDE_TOKEN = runner.CLAUDE_TOKEN  # see login.py
 # Other ways to pay for Claude Code. They are never picked up from the shell, only from an explicit --env:
 # Claude Code prefers them to the subscription, so an exported API key would silently be billed per use.
-CLAUDE_CLOUDS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
-CLAUDE_BILLED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") + CLAUDE_CLOUDS
+CLAUDE_BILLED = runner.CLAUDE_BILLED
 # a person's or an account's own secret, unlike the switches to a cloud provider above
-CLAUDE_SECRETS = (CLAUDE_TOKEN, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+CLAUDE_SECRETS = tuple(k for k in (CLAUDE_TOKEN,) + CLAUDE_BILLED if k not in runner.CLOUD_LOGINS)
 
 # credentials forwarded into the sandbox automatically when present locally
 AGENT_ENV = {
@@ -189,11 +190,57 @@ def run_argv(argv, stdin=None, timeout=180, text=True, where="the machine", cwd=
     return proc.returncode, (out.decode("utf-8", "replace") if text else out), err
 
 
-def finish_state(st, run_id, machine, alive, lost_reason=LOST, starting_ok=True):
-    """Fill in what only the machine knows, and mark a shift whose sandbox died as lost.
+# The fields of state.json that code outside the sandbox may use, with their types. The agent can write anything into
+# that file, so a field that is not listed here does not get out of the sandbox, and one of the wrong type is None.
+CHECK = {"name": str, "cmd": str, "passed": bool, "exit_code": float, "duration": float, "tail": str}
+CRITERION = {"text": str, "passed": bool, "evidence": str}
+STATE = {
+    "goal": str, "status": str, "phase": str, "reason": str, "final_status": str, "branch": str, "summary": str,
+    "agent": {"kind": str, "model": str, "cmd": str},
+    "started_at": str, "updated_at": str, "finished_at": str, "base_sha": str, "head_sha": str,
+    "budget_seconds": float, "spent_seconds": float, "cost_usd": float, "max_cost_usd": float,
+    "iteration": float, "max_iterations": float,
+    "diff": {"files": float, "insertions": float, "deletions": float},
+    "checks": [CHECK], "baseline": [CHECK], "criteria": [CRITERION], "events": [{"at": str, "text": str}],
+    "iterations": [{
+        "n": float, "started_at": str, "status": str, "duration": float, "headline": str, "summary": str, "commit": str,
+        "files": float, "insertions": float, "deletions": float, "cost_usd": float, "agent_exit": float,
+        "timed_out": bool, "oom": bool, "reverted": [str], "checks": [CHECK], "review": [CRITERION]}],
+}
+# what a terminal obeys or what turns text around, except line breaks and tabs
+CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def typed(value, shape):
+    """What `shape` allows of a value from the sandbox, else None. An entry of a list always has all its fields."""
+    if isinstance(shape, dict):
+        return {k: typed(value[k], sh) for k, sh in shape.items() if k in value} if isinstance(value, dict) else None
+    if isinstance(shape, list):
+        items = [typed(v, shape[0]) for v in value] if isinstance(value, list) else []
+        if isinstance(shape[0], dict):
+            blank = {k: "" if sh is str else [] if isinstance(sh, list) else None for k, sh in shape[0].items()}
+            return [{k: blank[k] if item.get(k) is None else item[k] for k in blank} for item in items if item is not None]
+        return [item for item in items if item is not None]
+    if shape is str:
+        return CONTROL.sub("", value) if isinstance(value, str) else None
+    if shape is float:   # or int; NaN and what is too large to calculate with are neither
+        return value if type(value) in (int, float) and abs(value) < 1e15 else None
+    return value if isinstance(value, shape) else None
+
+
+def finish_state(raw, run_id, machine, alive, lost_reason=LOST, starting_ok=True):
+    """The state of a shift, from the text of its state.json or from a dict. Every state goes through here: it keeps
+    what STATE allows, fills in what only the machine knows, and marks a shift whose sandbox died as lost.
     `starting_ok` says that a shift without a sandbox may simply not have started yet."""
+    if not isinstance(raw, dict):
+        try:
+            raw = json.loads(raw or "{}")
+        except (ValueError, RecursionError):
+            raw = {}
+    st = typed(raw, STATE) or {}
+    st["iterations"] = [it for it in st.get("iterations") or [] if it["n"] is not None]
     st["id"] = run_id
-    st.setdefault("status", "starting")
+    st["status"] = st.get("status") or "starting"
     st["machine"] = machine
     st["owner"] = None   # a machine that several people use may know it
     st["alive"] = alive
@@ -550,16 +597,13 @@ class DockerMachine(Machine):
         head, _, archive = out.partition(b"@@states\n")
         words = [line.split(" ", 1) for line in head.decode().splitlines()]
         alive = {rid for word, rid in words if word == "alive"}
-        states = {rid: {} for word, rid in words if word == "run"}
+        states = {rid: "" for word, rid in words if word == "run"}
         if archive:
             with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
                 for member in tar:
                     if member.isreg():
-                        try:
-                            states[member.name.split("/")[0]] = json.loads(tar.extractfile(member).read())
-                        except ValueError:
-                            pass
-        return {rid: finish_state(st, rid, self.name, rid in alive) for rid, st in states.items()}
+                        states[member.name.split("/")[0]] = tar.extractfile(member).read()
+        return {rid: finish_state(raw, rid, self.name, rid in alive) for rid, raw in states.items()}
 
     def sh_argv(self, run_id, script, tty=False):
         return self.argv(IO_SCRIPT.format(id=run_id, mounts=MOUNTS, script=shlex.quote(script)), tty)
@@ -713,10 +757,9 @@ def read_env_flags(flags, saved):
         if value is None:
             raise NightshiftError("--env %s: that variable is not set in your shell" % name)
         env[name] = value
-    if pays_for_claude(env):
-        env.setdefault(CLAUDE_TOKEN, "")  # asked for by name, so it replaces the subscription
-        if not any(env.get(k) for k in CLAUDE_CLOUDS):
-            env.update(dict.fromkeys(CLAUDE_CLOUDS, ""))  # ... and a cloud account, which Claude Code would prefer to a key
+    if runner.claude_payer(env):  # asked for by name, so it replaces every other way to pay
+        for key in (CLAUDE_TOKEN,) + CLAUDE_BILLED:
+            env.setdefault(key, "")
     check_env(env)
     return env
 
@@ -762,9 +805,8 @@ def collect_env(agent_kind, extra, cfg, machine_env=None):
 
 def claude_login(env):
     """What pays for a Claude Code shift with this environment, in words."""
-    if env.get(CLAUDE_TOKEN):
-        return "your Claude subscription"
-    return "%s (billed per use, not your subscription)" % next(k for k in CLAUDE_BILLED if env.get(k))
+    payer = runner.claude_payer(env)
+    return "your Claude subscription" if payer == CLAUDE_TOKEN else "%s (billed per use, not your subscription)" % payer
 
 
 def dockerfile_hash(text):
@@ -944,11 +986,29 @@ def pull(machine, run_id, repo_dir="."):
         current = git_out(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False)
         if current == branch:
             raise NightshiftError("Branch %s is checked out here; switch to another branch first." % branch)
-        git_out(repo, "fetch", "-q", "--no-tags", bundle, "+refs/heads/%s:refs/heads/%s" % (branch, branch))
+        fetched = "refs/nightshift-pull/" + run_id     # what the last pull brought. Git would take refs/nightshift/ for the branch
+        before = git_out(repo, "rev-parse", "-q", "--verify", fetched, check=False)
+        git_out(repo, "fetch", "-q", "--no-tags", bundle, "+refs/heads/%s:%s" % (branch, fetched))
     finally:
         os.unlink(bundle)
+    move_branch(repo, branch, fetched, before)
     count = git_out(repo, "rev-list", "--count", rng, check=False)
     return branch, int(count or 0)
+
+
+def move_branch(repo, branch, fetched, before):
+    """Bring a local branch to what was fetched, without losing a commit that the user made on it. `before` is what
+    the last pull fetched: a branch that is still there is not the user's work, even if the agent rewrote its own."""
+    ref = "refs/heads/" + branch
+    old, new = (git_out(repo, "rev-parse", "-q", "--verify", r, check=False) for r in (ref, fetched))
+    has = lambda tip, commit: git_out(repo, "merge-base", tip, commit, check=False) == commit
+    if old and has(old, new):
+        return      # nothing new, or the user has merged it already
+    if old and old != before and not has(new, old):
+        raise NightshiftError("Your local branch %s has commits that are not from the shift. Nothing was changed.\n"
+                              "Merge the shift's work into it and try again:\n\n    git checkout %s && git merge %s && git checkout -"
+                              % (branch, branch, fetched))
+    git_out(repo, "update-ref", ref, new)
 
 
 def knows_start(repo, start):
@@ -988,8 +1048,7 @@ def open_pull_request(machine, run_id, st, repo_dir="."):
         # gh goes first: without a login nothing is pushed
         found = json.loads(must("gh pr list", ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url,isCrossRepository"]))
         found = [pr for pr in found if not pr["isCrossRepository"]]  # a fork may have a branch of the same name
-        retry, advice = advice, ("If origin has commits that you do not have, merge them into that branch and run `git push "
-                                 "origin %s`: another `nightshift pull` would undo your merge. Otherwise: %s" % (branch, advice))
+        retry, advice = advice, "If origin has commits that you do not have, merge them into that branch first. " + advice
         must("git push", ["git", "push", "--no-follow-tags", "origin", "%s:%s" % (ref, ref)])
         advice = "It is also on origin already, without a pull request. " + retry
         if found:

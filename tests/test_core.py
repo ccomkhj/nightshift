@@ -376,6 +376,45 @@ class CoreCase(unittest.TestCase):
                 seen += 1
         self.assertGreater(seen, 40)
 
+    def test_no_state_file_of_a_sandbox_can_break_or_steer_what_reads_it(self):
+        """The agent can write anything into state.json. Whoever reads a field may rely on its type."""
+        junk = [None, 5, -1.5, True, "x", "<img src=x>", "\x1b]0;title\x07\x1b[2J\u202e", [], [1], [None], {}, {"a": 1}, [{}], [{"passed": "x"}],
+                float("nan"), float("inf"), 10 ** 400]
+        fields = list(core.STATE) + ["id", "machine", "owner", "alive", "unknown"]
+        raws = [json.dumps(v) for v in junk] + ["", "{", "[" * 100000, "\x00", b"\xff\xfe"]
+        raws += [json.dumps(dict({"status": "running"}, **{field: value})) for field in fields for value in junk]
+        raws += [json.dumps({"status": "succeeded", "iterations": [dict({"n": 1}, **{field: value})]})
+                 for field in core.STATE["iterations"][0] for value in junk]
+        states = {"r%d" % i: core.finish_state(raw, "r%d" % i, "box", True) for i, raw in enumerate(raws)}
+
+        class Box(core.Machine):
+            def fetch_states(self, run_id=None):
+                return {rid: dict(st) for rid, st in states.items() if run_id in (None, rid)}
+
+        with mock.patch.object(core, "all_machines", lambda cfg: [Box("box")]), mock.patch.object(core, "get_machine", lambda *a: Box("box")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main(["ls"]), 0)
+            for rid in states:
+                self.assertEqual(main(["status", rid]), 0)
+        for rid, st in states.items():
+            self.assertEqual((st["id"], st["machine"], st["alive"]), (rid, "box", True))
+            core.pull_request_text(rid, st)
+            server.summary(st)
+            for it in st.get("iterations") or []:                  # the dashboard puts these into its page as they are
+                self.assertTrue(all(it[k] is None or type(it[k]) in (int, float) for k in ("n", "files", "insertions", "deletions", "cost_usd")))
+        self.assertNotRegex(out.getvalue(), "\x1b[^\\[]|\x1b\\[2J|\x07|\u202e")
+
+    def test_the_checks_that_the_rules_name_exist(self):
+        tests = "".join(p.read_text() for p in (REPO / "tests").glob("test_*.py"))
+        for name in re.findall(r"`(test_\w+)`", (REPO / "AGENTS.md").read_text()):
+            self.assertIn("def %s(" % name, tests, "AGENTS.md names a test that is gone: update its row")
+
+    def test_what_needs_a_sandbox_or_a_cluster_is_in_the_file_that_ci_runs(self):
+        for path in (REPO / "tests").glob("test_*.py"):
+            if path.name not in ("test_e2e.py", "test_core.py"):
+                self.assertNotIn("NIGHTSHIFT_E2E", path.read_text(),
+                                 "CI starts only tests.test_e2e with Docker or a cluster: move these tests from %s there" % path.name)
+
     def test_cli_parses_a_full_run(self):
         args = build_parser().parse_args(["run", "Make", "it", "work", "-d", "make test", "-d", "make lint", "-c", "docs updated",
                                           "-b", "6h", "--protect", "tests/", "--on", "box", "--gpus", "all"])

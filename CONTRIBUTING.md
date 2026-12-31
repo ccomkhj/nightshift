@@ -7,14 +7,14 @@ Thanks for helping. The project aims to stay small, dependency-free and easy to 
 ```bash
 python -m unittest discover -s tests                 # fast tests, no Docker or cluster needed
 NIGHTSHIFT_E2E=1 python -m unittest tests.test_e2e   # a complete shift in Docker
-NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=docker-desktop python -m unittest tests.test_e2e tests.test_admin   # ... on that cluster
+NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=docker-desktop python -m unittest tests.test_e2e   # ... on that cluster
 python -m nightshift demo && python -m nightshift ui # try your change by hand
 ```
 
 The cluster tests work with any local cluster (Docker Desktop, kind, minikube). They use namespaces of their
 own (`nightshift-e2e-...`) and delete them. Run them after every change to `kube.py` or `docs/kubernetes-*.yaml`: the
 fast tests check nightshift's logic, but only a cluster checks the manifests. CI runs them on several
-Kubernetes versions, because clusters differ in what they accept. It does not run `tests.test_admin` on a cluster yet.
+Kubernetes versions, because clusters differ in what they accept.
 
 Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your real configuration.
 
@@ -41,11 +41,6 @@ Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your 
 
 ## Ground rules
 
-- No runtime dependencies, on the laptop or in the sandbox.
-- The remote machine needs only Docker, a cluster only the user's own `kubectl` access. Do not add host or cluster requirements.
-- Code outside a backend never names Docker, SSH or kubectl: it goes through the `Machine` contract in `core.py`. A new backend implements that contract and nothing else changes.
-- An option a backend cannot honour is an error, never silently ignored.
-- Every change to the loop needs a test in `tests/test_runner.py`; those tests drive the real loop with small scripted agents.
-- Adding an agent means adding a case to `agent_command()` in the runner and its credential names to `AGENT_ENV` in `core.py`.
+[AGENTS.md](AGENTS.md) lists them for people and coding agents, each with the check that enforces it.
 
 By contributing you agree that your work is licensed under Apache 2.0.

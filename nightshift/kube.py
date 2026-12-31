@@ -550,7 +550,7 @@ class KubeMachine(Machine):
             rc, out, _ = self.kubectl(["exec", view["pod"], "-c", "sandbox", "--", "cat", "/nightshift/state.json"], timeout=45)
             if rc != 0 and self.has_ended(run_id, view["pod"]):
                 return self.shift_state(run_id, self.group(run_id), full)
-            return core.finish_state(self.parse_state(out if rc == 0 else ""), run_id, self.name, True)
+            return core.finish_state(out if rc == 0 else "", run_id, self.name, True)
         if view["waiting"] is not None:
             reason = self.why_no_pod(run_id) if view["waiting"] == NO_POD else view["waiting"]
             return core.finish_state({"status": "starting", "phase": "scheduling", "reason": reason},
@@ -558,21 +558,14 @@ class KubeMachine(Machine):
         snapshot = group.get("snapshot")
         if snapshot and not full:
             return core.finish_state(snapshot, run_id, self.name, False)
-        st = self.parse_state(self.sh(run_id, "cat state.json 2>/dev/null", timeout=400)[1])
-        st = core.finish_state(st, run_id, self.name, False, view["failure"] or core.LOST, starting_ok=False)
+        raw = self.sh(run_id, "cat state.json 2>/dev/null", timeout=400)[1]
+        st = core.finish_state(raw, run_id, self.name, False, view["failure"] or core.LOST, starting_ok=False)
         if not snapshot:  # so that the next listing needs no pod
             compact = {k: st[k] for k in STATE_KEYS if k in st}
             for key in ("checks", "criteria"):
                 compact[key] = [{"passed": c.get("passed")} for c in st.get(key) or []]
             self.kubectl(["annotate", "--overwrite", "pvc", obj_name(run_id), "%s=%s" % (ANN_STATE, json.dumps(compact))])
         return st
-
-    @staticmethod
-    def parse_state(text):
-        try:
-            return json.loads(text or "{}")
-        except ValueError:
-            return {}
 
     def pod_for(self, run_id):
         """A running pod that mounts the run directory: the shift's own, else an io pod."""

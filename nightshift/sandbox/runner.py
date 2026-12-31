@@ -40,7 +40,10 @@ WS = Path(os.environ.get("NIGHTSHIFT_WORKSPACE", "/workspace"))
 TERMINAL = ("succeeded", "out_of_budget", "stalled", "blocked", "stopped", "failed")
 SECRET_ENV = ("NIGHTSHIFT_SLACK_WEBHOOK", "NIGHTSHIFT_SLACK_BOT_TOKEN", "NIGHTSHIFT_WEBHOOK")
 MAX_CRASHES = 3  # the sandbox was killed this often without finishing a session in between
+CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # the user's Claude subscription
 CLOUD_LOGINS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+# Billed per use. Claude Code takes the first of these that is set, and any of them before the subscription.
+CLAUDE_BILLED = CLOUD_LOGINS + ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY")
 LOGIN_ERRORS = ("authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error")
 JUNK = "__pycache__/\n*.pyc\n.pytest_cache/\n.venv/\nnode_modules/\n.DS_Store\n"
 GOAL_CRITERION = "The goal, as stated, is fully achieved and you verified it yourself (not just claimed in notes)."
@@ -67,6 +70,12 @@ def fmt_dur(seconds):
     if m:
         return "%dm %02ds" % (m, s)
     return "%ds" % s
+
+
+def claude_payer(env):
+    """The variable that pays for Claude Code in this environment, or None. The subscription wins: child_env() hides
+    the others from Claude Code then."""
+    return next((k for k in (CLAUDE_TOKEN,) + CLAUDE_BILLED if env.get(k)), None)
 
 
 def read_text(path, default=""):
@@ -465,14 +474,10 @@ class Runner:
         env.setdefault("IS_SANDBOX", "1")
         env.setdefault("CI", "1")
         env.setdefault("GEMINI_CLI_TRUST_WORKSPACE", "true")  # else Gemini CLI refuses to run headless
-        if env.get("CLAUDE_CODE_OAUTH_TOKEN"):  # the subscription: Claude Code would prefer any of these to it
-            for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") + CLOUD_LOGINS:
+        payer = claude_payer(env)
+        for key in (CLAUDE_TOKEN,) + CLAUDE_BILLED:
+            if not env.get(key) or (payer == CLAUDE_TOKEN and key != payer):  # blank: the user chose another way to pay
                 env.pop(key, None)
-        else:
-            env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-            for key in CLOUD_LOGINS:
-                if not env.get(key):  # blank: the user chose another way to pay
-                    env.pop(key, None)
         env["NIGHTSHIFT"] = "1"
         env["NIGHTSHIFT_NOTES"] = str(self.notes)
         if env.get("OPENAI_API_KEY") and not env.get("CODEX_API_KEY"):
@@ -970,8 +975,8 @@ class Runner:
             if res.get("limit"):
                 return "out_of_budget", res["limit"]
             if res["error"] in LOGIN_ERRORS:  # retrying cannot help
-                cloud = next((k for k in CLOUD_LOGINS if self.child_env().get(k)), None)
-                if cloud:  # a personal token is not the way out
+                cloud = claude_payer(self.child_env())
+                if cloud in CLOUD_LOGINS:  # a personal token is not the way out
                     return "failed", "the cloud account that pays for Claude refused the agent (%s; %s is set). Ask whoever set it up, then: %s" % (
                         first_line(res["last_text"], 150), cloud, "nightshift resume %s" % spec["id"])
                 return "failed", "the agent's login was refused (%s). Run `nightshift login`, then: %s" % (
