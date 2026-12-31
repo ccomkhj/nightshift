@@ -1,0 +1,150 @@
+# Optional: deletes shifts that ended more than KEEP_DAYS days ago, every night.
+#
+# This also deletes RESULTS THAT NOBODY PULLED. A shift is its volume: once that is gone, so are the branch,
+# the report and the logs. Tell everyone who uses the namespace.
+#
+# An admin edits KEEP_DAYS and applies it after kubernetes-namespace.yaml:
+#     kubectl --context my-cluster apply -f docs/kubernetes-cleanup.yaml
+# To run it now and see what it deletes:
+#     kubectl --context my-cluster -n nightshift create job cleanup-now --from=cronjob/nightshift-cleanup
+#     kubectl --context my-cluster -n nightshift logs -f job/cleanup-now
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nightshift-cleanup
+  namespace: nightshift
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nightshift-cleanup
+  namespace: nightshift
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims, pods]
+    verbs: [list, delete]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, delete]
+  - apiGroups: [""]          # it cannot read them
+    resources: [secrets, configmaps]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nightshift-cleanup
+  namespace: nightshift
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nightshift-cleanup
+subjects:
+  - kind: ServiceAccount
+    name: nightshift-cleanup
+    namespace: nightshift
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightshift-cleanup
+  namespace: nightshift
+spec:
+  schedule: "17 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            # not "nightshift": the NetworkPolicy of the sandboxes would keep this pod from the API server
+            app.kubernetes.io/name: nightshift-cleanup
+        spec:
+          serviceAccountName: nightshift-cleanup
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: cleanup
+              image: python:3.12-slim
+              env:
+                - name: KEEP_DAYS
+                  value: "14"
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {cpu: 500m, memory: 256Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              command: ["python3", "-u", "-c"]
+              args:
+                - |
+                  import json, os, ssl, time, urllib.error, urllib.request
+
+                  LOGIN = "/var/run/secrets/kubernetes.io/serviceaccount/"
+                  TLS = ssl.create_default_context(cafile=LOGIN + "ca.crt")
+                  TOKEN = open(LOGIN + "token").read()
+                  NAMESPACE = open(LOGIN + "namespace").read()
+                  SERVER = "https://%s:%s" % (os.environ["KUBERNETES_SERVICE_HOST"], os.environ["KUBERNETES_SERVICE_PORT"])
+                  KEEP_DAYS = int(os.environ["KEEP_DAYS"])
+                  if KEEP_DAYS < 0:
+                      raise SystemExit("KEEP_DAYS must not be negative")
+
+                  def api(method, resource, name="", query="", body=None):
+                      """The answer of the API, or None if there is no such object. Any other error ends the cleanup."""
+                      group = "/apis/batch/v1" if resource == "jobs" else "/api/v1"
+                      url = "%s%s/namespaces/%s/%s/%s" % (SERVER, group, NAMESPACE, resource, name)
+                      req = urllib.request.Request(url.rstrip("/") + query, json.dumps(body).encode() if body else None, method=method,
+                                                   headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
+                      try:
+                          with urllib.request.urlopen(req, timeout=60, context=TLS) as res:
+                              return json.load(res)
+                      except urllib.error.HTTPError as err:
+                          if err.code == 404:
+                              return None
+                          raise
+
+                  def last_used(volume, job, pods):
+                      """When something last happened to a shift, or None while its Job is unfinished."""
+                      # A pod may be newer than the end: `report`, `pull` and `resume` read the volume through one.
+                      times = [o["metadata"]["creationTimestamp"] for o in [volume, *pods]]
+                      # `nightshift stop` may delete the Job. The next `nightshift ls` then notes the end on the volume.
+                      times += [f["time"] for f in volume["metadata"].get("managedFields", []) if f.get("time")]
+                      if job:
+                          ended = [c["lastTransitionTime"] for c in job.get("status", {}).get("conditions", [])
+                                   if c["type"] in ("Complete", "Failed") and c["status"] == "True"]
+                          if not ended:
+                              return None
+                          times += [job["metadata"]["creationTimestamp"], *ended]
+                      return max(times)
+
+                  # The API writes every time in this form and in UTC, so times compare as text.
+                  limit = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - KEEP_DAYS * 86400))
+                  count = 0
+                  for volume in api("GET", "persistentvolumeclaims", query="?labelSelector=nightshift.run")["items"]:
+                      run_id = volume["metadata"]["labels"]["nightshift.run"]
+                      name = "nightshift-" + run_id
+                      if volume["metadata"]["name"] != name:
+                          continue  # somebody's own volume with our label
+                      job = api("GET", "jobs", name)
+                      pods = api("GET", "pods", query="?labelSelector=nightshift.run%3D" + run_id)["items"]
+                      used = last_used(volume, job, pods)
+                      if used is None or used > limit:
+                          continue
+                      print("deleting shift %s, last used %s" % (run_id, used))
+                      api("DELETE", "jobs", name, body={"propagationPolicy": "Background"})
+                      for pod in pods:
+                          api("DELETE", "pods", pod["metadata"]["name"])
+                      api("DELETE", "secrets", name)
+                      api("DELETE", "configmaps", name)
+                      # Last: the volume is what the next cleanup finds the shift by if this one is interrupted.
+                      api("DELETE", "persistentvolumeclaims", name)
+                      count += 1
+                  print("deleted %d shift(s) that ended more than %d days ago" % (count, KEEP_DAYS))
