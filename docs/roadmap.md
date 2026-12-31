@@ -28,5 +28,4 @@ A cluster turns "one agent on one box" into a fleet, and most of the plan builds
 - **Cost in the report:** node-hours and agent spend per shift, with a budget in dollars across both
 - **Images built in the cluster** from `.nightshift/Dockerfile` (BuildKit), no registry setup by hand
 - **Network allowlists** as NetworkPolicy, and a hardened runtime (gVisor, Kata) by default where available
-- optional pull request creation when a shift succeeds
 - Discord, email and Linear/GitHub issue notifications

@@ -61,6 +61,10 @@ nightshift pull              # the changes, as a branch nightshift/<id>
 
 `pull` prints the two commands to review and merge the branch. Nothing reaches your code before you merge.
 
+To review it with your team instead, `nightshift pull --pr` also pushes the branch and opens a draft pull request.
+It uses `git` and [`gh`](https://cli.github.com) on your computer, logged in. Your CI then runs the agent's code
+[before anyone has read it](security.md).
+
 ## While it runs
 
 | I want to ... | Command |
