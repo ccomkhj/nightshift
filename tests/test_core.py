@@ -336,7 +336,7 @@ class CoreCase(unittest.TestCase):
         def anchors(path):
             prose = re.sub(r"```.*?```", "", path.read_text(), flags=re.S)
             return {re.sub(r"[^\w\- ]", "", h.lower()).strip().replace(" ", "-") for h in re.findall(r"^#+ (.+)$", prose, re.M)}
-        for path in DOCS:
+        for path in [*DOCS, REPO / "docs" / "eks" / "README.md"]:
             for link in re.findall(r"\]\(([^)\s]+)\)", path.read_text()):
                 if re.match(r"[a-z]+:", link):
                     continue

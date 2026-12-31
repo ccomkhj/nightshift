@@ -1,0 +1,11 @@
+{
+  "name": "team",
+  "context": "my-cluster",
+  "namespace": "nightshift",
+  "storage_class": "nightshift-gp3",
+  "node_selector": {"dedicated": "nightshift"},
+  "tolerations": [{"key": "dedicated", "operator": "Equal", "value": "nightshift", "effect": "NoSchedule"}],
+  "size": {"cpu": "2", "memory": "8Gi", "storage": "20Gi"},
+  "env": {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "eu-central-1"},
+  "pod_patch": {"serviceAccountName": "nightshift-bedrock"}
+}

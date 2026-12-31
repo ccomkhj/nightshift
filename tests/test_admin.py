@@ -170,6 +170,30 @@ class CleanupCase(unittest.TestCase):
         self.assertEqual(used, granted)
 
 
+class ProfileCase(unittest.TestCase):
+    """docs/eks/team.json, the profile that members join."""
+    PROFILE = json.loads((DOCS / "eks" / "team.json").read_text())
+
+    def test_a_shift_lands_on_the_nodes_and_the_storage_of_the_kit(self):
+        pool, storage = ((DOCS / "eks" / name).read_text() for name in ("nodepool.yaml", "storageclass.yaml"))
+        label = re.search(r"\n      labels:\n        (\S+): (\S+)\n", pool).groups()
+        taint = re.search(r"\n      taints:\n        - key: (\S+)\n          value: (\S+)\n          effect: (\S+)\n", pool).groups()
+        machine = kube.KubeMachine(**self.PROFILE)
+        size = dict(machine.sandbox_size({}), image="x")
+        objects = {o["kind"]: o["spec"] for o in machine.objects("a-1", size, {}, {}) if "spec" in o}
+        pod = objects["Job"]["template"]["spec"]
+        self.assertEqual(pod["nodeSelector"], dict([label]))
+        self.assertEqual(pod["tolerations"], [dict(zip(("key", "value", "effect"), taint), operator="Equal")])
+        self.assertEqual(objects["PersistentVolumeClaim"]["storageClassName"], re.search(r"\n  name: (\S+)\n", storage).group(1))
+        self.assertIn("\n  name: %s\n" % machine.namespace, (DOCS / "kubernetes-namespace.yaml").read_text())
+
+    def test_the_profile_uses_the_role_and_holds_no_secret(self):
+        self.assertEqual(self.PROFILE["pod_patch"], {"serviceAccountName": "nightshift-bedrock"})
+        self.assertEqual(set(self.PROFILE["env"]), {"CLAUDE_CODE_USE_BEDROCK", "AWS_REGION"})
+        self.assertEqual(set(self.PROFILE), {"name", "context", "namespace", "storage_class", "node_selector", "tolerations",
+                                             "size", "env", "pod_patch"})
+
+
 @unittest.skipUnless(CONTEXT, "set NIGHTSHIFT_E2E=1 and NIGHTSHIFT_E2E_CONTEXT to run (needs a cluster)")
 class ClusterCase(unittest.TestCase):
     NAMESPACE = "nightshift-e2e-%d-admin" % os.getpid()
