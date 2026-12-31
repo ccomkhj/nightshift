@@ -368,13 +368,14 @@ def cmd_pull(args):
         size = machine.pull_archive(rid, args.archive)
         print("Workspace saved to %s (%.1f MB)" % (args.archive, size / 1e6))
         return
+    st = machine.get_state(rid) if args.pr else None
     branch, count = core.pull(machine, rid, args.repo)
     if not count:
         print("The shift has not committed any changes yet.")
         return
     ok("Fetched %d commit(s) into local branch %s" % (count, bold(branch)))
     if args.pr:
-        url, created, st = core.open_pull_request(machine, rid, args.repo)
+        url, created = core.open_pull_request(machine, rid, st, args.repo)
         if not url:
             print("The shift has not committed any changes yet.")
             return

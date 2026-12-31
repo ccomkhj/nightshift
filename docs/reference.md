@@ -36,7 +36,8 @@ nightshift demo                      a complete shift on a toy project (--agent 
 
 `pull --pr` pushes the branch to the remote `origin`, never with force, and opens a draft against the default branch
 of the repository. If the branch has an open pull request, e.g. after `resume`, that one gets the new commits and
-keeps its title and text. A shift that has not succeeded gets one too, and its text says so.
+keeps its title and text. It refuses a shift that did not start from a commit on a branch of the repository you are in.
+A shift that has not succeeded gets one too, and its text says so.
 
 The branch starts from what you sent with `run`: commits you had not pushed and uncommitted changes become part of
 the pull request.

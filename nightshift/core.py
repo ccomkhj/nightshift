@@ -929,22 +929,33 @@ def pull(machine, run_id, repo_dir="."):
         current = git_out(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False)
         if current == branch:
             raise NightshiftError("Branch %s is checked out here; switch to another branch first." % branch)
-        git_out(repo, "fetch", "-q", bundle, "+refs/heads/%s:refs/heads/%s" % (branch, branch))
+        git_out(repo, "fetch", "-q", "--no-tags", bundle, "+refs/heads/%s:refs/heads/%s" % (branch, branch))
     finally:
         os.unlink(bundle)
     count = git_out(repo, "rev-list", "--count", rng, check=False)
     return branch, int(count or 0)
 
 
-def open_pull_request(machine, run_id, repo_dir="."):
+def knows_start(repo, start):
+    """Whether a branch of this repository has the commit a shift started from. Local branches of shifts do not
+    count: `pull` creates them for a shift of any project. The commit may hold the uncommitted changes that `run`
+    sent, which no branch has: then its parent counts."""
+    refs = [ref for commit in (start, start + "^")
+            for ref in git_out(repo, "for-each-ref", "--format=%(refname)", "--contains", commit,
+                               "refs/heads", "refs/remotes", check=False).splitlines()]
+    return any(not ref.startswith("refs/heads/nightshift/") for ref in refs)
+
+
+def open_pull_request(machine, run_id, st, repo_dir="."):
     """Push the branch that `pull` fetched to origin and open a draft pull request for it, with the user's own git
-    and gh. A pull request that is already open gets the new commits instead.
-    Returns (url, created, state). The url is None if the shift has not committed anything."""
+    and gh. A pull request that is already open gets the new commits instead. `st` is the state from before `pull`:
+    a later one could describe commits that were not fetched.
+    Returns (url, created). The url is None if the shift has not committed anything."""
     branch, repo = "nightshift/" + run_id, find_repo(repo_dir)
     ref = "refs/heads/" + branch
-    st = machine.get_state(run_id)
     if git_out(repo, "rev-parse", ref) == st.get("base_sha"):  # `pull` also counts the user's own uncommitted changes
-        return None, False, st
+        return None, False
+    advice = "Try again with `nightshift pull %s --pr`." % run_id
 
     def must(what, argv, stdin=None):
         rc, out, err = run_argv(argv, stdin=stdin, timeout=900, where="GitHub", cwd=str(repo))
@@ -955,17 +966,25 @@ def open_pull_request(machine, run_id, repo_dir="."):
     try:
         if "origin" not in git_out(repo, "remote").splitlines():
             raise NightshiftError("this repository has no remote called origin to push to.")
+        start = (registry_load(run_id) or {}).get("upstream_sha") or st.get("base_sha")
+        if not start or not knows_start(repo, start):  # pushing would publish the history of another project
+            advice = "Run it inside the repository the shift was started from."
+            raise NightshiftError("the shift started from a commit that is on no branch here, except on those of shifts. Nothing was pushed.")
         # gh goes first: without a login nothing is pushed
-        found = json.loads(must("gh pr list", ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url"]))
-        must("git push", ["git", "push", "origin", "%s:%s" % (ref, ref)])
+        found = json.loads(must("gh pr list", ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url,isCrossRepository"]))
+        found = [pr for pr in found if not pr["isCrossRepository"]]  # a fork may have a branch of the same name
+        retry, advice = advice, ("If origin has commits that you do not have, merge them into that branch and run `git push "
+                                 "origin %s`: another `nightshift pull` would undo your merge. Otherwise: %s" % (branch, advice))
+        must("git push", ["git", "push", "--no-follow-tags", "origin", "%s:%s" % (ref, ref)])
+        advice = "It is also on origin already, without a pull request. " + retry
         if found:
-            return found[0]["url"], False, st
+            return found[0]["url"], False
         title, body = pull_request_text(run_id, dict(st, goal=(registry_load(run_id) or {}).get("goal") or st.get("goal")))
         return must("gh pr create", ["gh", "pr", "create", "--draft", "--head", branch, "--title=" + title, "--body-file", "-"],
-                    stdin=body.encode("utf-8", "replace")), True, st
+                    stdin=body.encode("utf-8", "replace")), True
     except NightshiftError as exc:
-        raise NightshiftError("Could not bring the shift to GitHub: %s\nIts work is safe in your local branch %s. "
-                              "Try again with `nightshift pull %s --pr`." % (exc, branch, run_id))
+        raise NightshiftError("Could not bring the shift to GitHub: %s\nIts work is safe in your local branch %s. %s"
+                              % (exc, branch, advice))
 
 
 def pull_request_text(run_id, st):
@@ -990,7 +1009,9 @@ def pull_request_text(run_id, st):
         "**%s.** %s" % (text(outcome), text(line(st.get("reason")))),
         "Shift `%s`. Full report: `nightshift report %s`" % (run_id, run_id),
         "## Goal", text(goal),
-        "## Definition of done", "\n".join(done) or "Nothing was checked.",
+        "## Definition of done",
+        *(["These are the last results. They can be older than the last commit."] if done and status != "succeeded" else []),
+        "\n".join(done) or "Nothing was checked.",
         "## Summary of the agent", text(st.get("summary")) or "The agent has not written one."]) + "\n"
 
 

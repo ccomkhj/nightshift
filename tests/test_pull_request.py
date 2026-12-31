@@ -16,7 +16,7 @@ from nightshift.cli import main
 BRANCH = "nightshift/x"
 URL = "https://github.com/o/r/pull/7"
 
-# Remembers every call, and the open pull requests by branch. FAIL in its folder names a subcommand that fails.
+# Remembers every call, and the open pull requests by branch. FORKS in its folder says they come from forks. FAIL in its folder names a subcommand that fails.
 FAKE_GH = """#!%s
 import json, pathlib, sys
 here, args = pathlib.Path(__file__).parent, sys.argv[1:]
@@ -28,9 +28,9 @@ prs = here / "prs"
 known = json.loads(prs.read_text()) if prs.exists() else {}
 branch = args[args.index("--head") + 1]
 if args[1] == "list":
-    print(json.dumps([{"url": known[branch]}] if branch in known else []))
+    print(json.dumps([{"url": known[branch], "isCrossRepository": (here / "FORKS").exists()}] if branch in known else []))
 elif args[1] == "create":
-    if branch in known:
+    if branch in known and not (here / "FORKS").exists():
         sys.exit("a pull request for branch already exists")
     known[branch] = %r
     prs.write_text(json.dumps(known))
@@ -45,6 +45,7 @@ class PullRequestCase(unittest.TestCase):
         base = Path(tmp.name)
         self.bin, self.mine, self.origin, self.sandbox = (base / n for n in ("bin", "mine", "origin.git", "sandbox"))
         self.bin.mkdir()
+        self.bundle_extra = []   # what else a sandbox puts into the bundle
         (self.bin / "gh").write_text(FAKE_GH % (sys.executable, URL))
         (self.bin / "gh").chmod(0o755)
         env = mock.patch.dict(os.environ, {
@@ -76,14 +77,14 @@ class PullRequestCase(unittest.TestCase):
 
     def pull(self, *args):
         """Run `nightshift pull x ARGS`: (exit code, stdout, stderr)."""
-        state, sandbox = self.state, self.sandbox
+        state, sandbox, extra = self.state, self.sandbox, self.bundle_extra
 
         class Sandbox(core.Machine):
             def get_state(self, run_id):
                 return dict(state)
 
             def export_bundle(self, run_id, rng):
-                proc = subprocess.run(["git", "bundle", "create", "-", rng], cwd=str(sandbox),
+                proc = subprocess.run(["git", "bundle", "create", "-", rng] + extra, cwd=str(sandbox),
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 return proc.returncode, proc.stdout, proc.stderr.decode()
 
@@ -127,6 +128,7 @@ class PullRequestCase(unittest.TestCase):
                      "not judged: docs are clear", "Rewrote the parser.", "`nightshift report x`"):
             self.assertIn(text, body)
         self.assertNotIn("not succeeded", body)
+        self.assertNotIn("older than", body)
 
     def test_a_second_pull_updates_the_same_pull_request(self):
         self.work("session 1")
@@ -164,7 +166,7 @@ class PullRequestCase(unittest.TestCase):
         fails("gh says no")
         self.assertEqual(self.pushed(), "")
         (self.bin / "FAIL").write_text("create")
-        fails("gh says no")
+        fails("gh says no", "on origin already")         # the user must know what is public
         (self.bin / "FAIL").unlink()
         self.git(self.mine, "remote", "rename", "origin", "elsewhere")
         fails("origin")
@@ -193,6 +195,73 @@ class PullRequestCase(unittest.TestCase):
         code, _, err = self.pull("--pr")
         self.assertEqual((code, self.pushed()), (1, "by a teammate"))
         self.assertIn("rejected", err)
+
+        # the advice works, and keeps the merge
+        self.assertIn("run `git push origin %s`" % BRANCH, err)
+        self.git(self.mine, "checkout", "-q", BRANCH)
+        self.git(self.mine, "merge", "-q", "-m", "merged", "origin/" + BRANCH)
+        self.git(self.mine, "push", "-q", "origin", BRANCH)
+        self.assertEqual(self.pushed(), "merged")
+
+    def other_project(self):
+        """The shift becomes one of a project that has nothing to do with this repository."""
+        self.sandbox = self.sandbox.parent / "other"
+        self.git(self.sandbox.parent, "init", "-q", "-b", BRANCH, str(self.sandbox))
+        self.work("private")
+        start = self.state["base_sha"] = self.git(self.sandbox, "rev-parse", "HEAD")
+        self.work("session 1")
+        return start
+
+    def test_a_shift_of_another_project_is_not_pushed(self):
+        start = self.other_project()
+        for record in ({"upstream_sha": start}, {}):          # started here, or by a teammate
+            self.record(**record)
+            for _ in range(2):                                # the first try leaves its commits in the repository
+                code, _, err = self.pull("--pr")
+                self.assertEqual((code, self.pushed(), self.gh_calls("create")), (1, "", []))
+                self.assertIn("Nothing was pushed", err)
+        self.git(self.mine, "branch", "nightshift/earlier", BRANCH)     # another shift of that project was pulled before
+        self.assertEqual((self.pull("--pr")[0], self.pushed()), (1, ""))
+
+    def test_a_shift_from_uncommitted_changes_or_of_a_teammate_is_pushed(self):
+        self.work("WIP on main")
+        self.state["base_sha"] = self.git(self.sandbox, "rev-parse", "HEAD")
+        self.work("session 1")
+        self.record()
+        self.assertEqual((self.pull("--pr")[0], self.pushed()), (0, "session 1"))
+
+    def test_tags_of_the_sandbox_go_nowhere(self):
+        self.work("session 1")
+        self.git(self.sandbox, "tag", "-a", "-m", "t", "v9.9.9")
+        self.git(self.mine, "config", "push.followTags", "true")
+        self.git(self.mine, "tag", "-a", "-m", "mine", "v1", "main")    # the user's own tag is not for this push either
+        self.bundle_extra = ["v9.9.9"]
+        self.assertEqual(self.pull("--pr")[0], 0)
+        self.assertEqual((self.git(self.mine, "tag"), self.git(self.origin, "tag"), self.pushed()), ("v1", "", "session 1"))
+
+    def test_a_pull_request_of_a_fork_is_not_the_one_of_the_shift(self):
+        self.work("session 1")
+        (self.bin / "prs").write_text(json.dumps({BRANCH: "https://github.com/o/r/pull/666"}))
+        (self.bin / "FORKS").write_text("")
+        code, out, _ = self.pull("--pr")
+        self.assertEqual((code, len(self.gh_calls("create"))), (0, 1))
+        self.assertIn("Opened a draft pull request: " + URL, out)
+
+    def test_the_text_never_claims_more_than_was_fetched(self):
+        self.work("half done")
+        self.state.update(status="running", reason="", checks=[{"cmd": "make test", "passed": True}])
+        pull = core.pull
+
+        def and_then_it_ends(*args):
+            res = pull(*args)
+            self.work("last session")
+            self.state.update(status="succeeded", reason="all checks pass")
+            return res
+        with mock.patch.object(core, "pull", and_then_it_ends):
+            self.assertEqual(self.pull("--pr")[0], 0)
+        self.assertEqual(self.pushed(), "half done")
+        self.assertIn("has not succeeded: running", self.created()[1])
+        self.assertIn("can be older than the last commit", self.created()[1])
 
     def test_text_from_the_sandbox_mentions_nobody_and_is_no_option(self):
         self.work("session 1")
