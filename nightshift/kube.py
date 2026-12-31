@@ -378,7 +378,7 @@ class KubeMachine(Machine):
             res.update(ok=False, status="Kubernetes %s is too old" % version,
                        hint="have an admin upgrade the cluster to Kubernetes %d.%d or newer" % MIN_VERSION)
         if res["ok"]:
-            res.update(self.check_storage_class())
+            res.update(self.check_storage_class(facts))
         rc, out, _ = self.kubectl(["get", "nodes", "-o", "json"], timeout=30)  # optional: many users may not list nodes
         if rc == 0:
             nodes = [n["status"].get("allocatable") or {} for n in json.loads(out).get("items", [])]
@@ -387,8 +387,9 @@ class KubeMachine(Machine):
         res["facts"] = ", ".join(facts)
         return res
 
-    def check_storage_class(self):
-        """What check() must add when no volume can be created: without its class, a shift waits forever."""
+    def check_storage_class(self, facts):
+        """What check() must add when no volume can be created: without a class, a shift waits forever. A class that
+        is named but missing is only a fact: volumes made by hand may carry the name of a class that does not exist."""
         rc, out, _ = self.kubectl(["get", "storageclasses", "-o", "json"], timeout=30)
         if rc != 0:   # they belong to the whole cluster: many users may not list them
             return {}
@@ -396,14 +397,13 @@ class KubeMachine(Machine):
         if self.storage_class in classes:
             return {}
         if self.storage_class:
-            status = "StorageClass %s does not exist" % self.storage_class
-        elif any(k.endswith("/is-default-class") and v == "true" for ann in classes.values() for k, v in ann.items()):
+            facts.append("no StorageClass %s: only volumes made by hand can be used" % self.storage_class)
             return {}
-        else:
-            status = "The cluster has no default StorageClass"
+        if any(k.endswith("/is-default-class") and v == "true" for ann in classes.values() for k, v in ann.items()):
+            return {}
         hint = ("register the cluster again with one of its classes (%s): --storage-class of `cluster add`, or \"storage_class\" "
                 "in the file for `cluster join`" % ", ".join(sorted(classes))) if classes else "have an admin create a StorageClass"
-        return {"ok": False, "status": status, "hint": hint}
+        return {"ok": False, "status": "The cluster has no default StorageClass", "hint": hint}
 
     def sandbox_size(self, opts, base=None):
         """Validated {"cpu", "memory", "gpus", "pod_patch"} from options, cluster defaults and built-in defaults.
@@ -443,7 +443,8 @@ class KubeMachine(Machine):
             raise NightshiftError(
                 "This repository has its own .nightshift/Dockerfile, and a cluster cannot build it for you.\n"
                 "Build and push it to a registry the cluster can pull from, then pass --image REGISTRY/IMAGE:TAG\n"
-                "(or set it once with `nightshift cluster add %s --image ...`)." % self.name)
+                "To set it once, register the cluster again with everything it has now and the image: --image of\n"
+                "`nightshift cluster add`, or \"image\" in the file for `nightshift cluster join`.")
         return "%s:%s" % (DEFAULT_IMAGE_REPO, core.dockerfile_hash(dockerfile))
 
     def start(self, run_id, upload, env, image, opts, say):
@@ -693,7 +694,15 @@ def read_profile(path):
             must(isinstance(v, str), '"%s" in "%s" must be a text, in quotes', k, key)
     must(set(entry.get("size", {})) <= set(DEFAULT_SIZE), '"size" can hold %s', ", ".join(DEFAULT_SIZE))
     must(all(isinstance(t, dict) for t in entry.get("tolerations", [])), '"tolerations" must be a list of objects')
-    must(isinstance(entry.get("pod_patch", {}).get("container", {}), dict), '"container" in "pod_patch" must be an object')
+    must(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", entry.get("namespace", "nightshift")),   # kubectl would take "--x" for an option
+         '"namespace" must be a name of lower-case letters, digits and hyphens')
+    container = entry.get("pod_patch", {}).get("container", {})
+    must(isinstance(container, dict), '"container" in "pod_patch" must be an object')
+    patched = container.get("env", [])
+    must(isinstance(patched, list) and all(isinstance(e, dict) for e in patched), '"env" in "pod_patch" must be a list of objects')
+    for key in (e.get("name") for e in patched):
+        must(key != core.CLAUDE_TOKEN and key not in core.CLAUDE_BILLED, 'set %s in "env", not in "pod_patch": '
+             'nightshift must know who pays for Claude', key)
     for key in core.CLAUDE_SECRETS:
         must(key not in entry.get("env", {}), '"env" must not hold %s: everyone who gets this file can read it. Let the '
              'cluster pay, e.g. with CLAUDE_CODE_USE_BEDROCK, or have everyone run `nightshift login`', key)

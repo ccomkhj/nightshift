@@ -470,6 +470,9 @@ class Runner:
                 env.pop(key, None)
         else:
             env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+            for key in CLOUD_LOGINS:
+                if not env.get(key):  # blank: the user chose another way to pay
+                    env.pop(key, None)
         env["NIGHTSHIFT"] = "1"
         env["NIGHTSHIFT_NOTES"] = str(self.notes)
         if env.get("OPENAI_API_KEY") and not env.get("CODEX_API_KEY"):

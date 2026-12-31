@@ -197,12 +197,12 @@ def read_pod_patch(path):
         raise NightshiftError("--pod-patch %s: %s" % (path, exc))
 
 
-def print_manifest(machine, text, secret):
-    """The manifest to stdout, what to do with it to the terminal."""
+def print_manifest(machine, text, secret, claude):
+    """The manifest to stdout, what to do with it to the terminal. `claude`: is Claude Code the agent?"""
     sys.__stdout__.write(text)
     sys.__stdout__.flush()
     kubectl = " ".join(machine.argv([]))
-    if core.pays_for_claude(machine.env):
+    if claude and core.pays_for_claude(machine.env):
         print("\n  This cluster pays for Claude Code. If the shift needs other variables, put them into the namespace once:\n    " + bold(
             "%s create secret generic %s --from-literal=NAME=VALUE" % (kubectl, secret)))
     else:
@@ -247,7 +247,7 @@ def cmd_run(args):
             pod_patch=read_pod_patch(args.pod_patch), repo_dir=args.repo, no_repo=args.no_repo,
             iteration_timeout=args.session_timeout, manifest_secret=args.secret if args.manifest else None, say=say)
         if args.manifest:
-            return print_manifest(machine, record, args.secret)
+            return print_manifest(machine, record, args.secret, args.agent == "claude" and not args.agent_cmd)
         ok("Shift started: %s" % bold(record["id"]))
     if args.json:
         print(json.dumps(record, indent=1))
@@ -485,7 +485,7 @@ def cmd_demo(args):
             cpu="1", memory="1g" if scripted else "2g",  # fits a laptop's cluster too
             manifest_secret=args.secret if args.manifest else None, say=say)
         if args.manifest:
-            print_manifest(machine, record, args.secret)
+            print_manifest(machine, record, args.secret, args.agent == "claude")
             return print(dim("  Demo repository: %s\n" % repo))
         ok("Shift started: %s" % bold(record["id"]))
     print("\n  Open the dashboard:  " + bold("nightshift ui") + "\n  Or follow along:     " + bold("nightshift logs -f") + "\n")

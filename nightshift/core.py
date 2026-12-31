@@ -33,8 +33,8 @@ LOST = "the sandbox is not running (try `nightshift resume`)"
 CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # the user's Claude subscription, see login.py
 # Other ways to pay for Claude Code. They are never picked up from the shell, only from an explicit --env:
 # Claude Code prefers them to the subscription, so an exported API key would silently be billed per use.
-CLAUDE_BILLED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
-                 "CLAUDE_CODE_USE_FOUNDRY")
+CLAUDE_CLOUDS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+CLAUDE_BILLED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") + CLAUDE_CLOUDS
 # a person's or an account's own secret, unlike the switches to a cloud provider above
 CLAUDE_SECRETS = (CLAUDE_TOKEN, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
@@ -715,6 +715,8 @@ def read_env_flags(flags, saved):
         env[name] = value
     if pays_for_claude(env):
         env.setdefault(CLAUDE_TOKEN, "")  # asked for by name, so it replaces the subscription
+        if not any(env.get(k) for k in CLAUDE_CLOUDS):
+            env.update(dict.fromkeys(CLAUDE_CLOUDS, ""))  # ... and a cloud account, which Claude Code would prefer to a key
     check_env(env)
     return env
 
@@ -731,10 +733,16 @@ def pays_for_claude(env):
 
 
 def collect_env(agent_kind, extra, cfg, machine_env=None):
-    """Environment for the sandbox. Later wins: the machine's variables, saved values, auto-forwarded agent
-    credentials, --env flags. Where the machine pays for Claude, the user's own Claude credentials stay on
+    """Environment for the sandbox. Later wins: the machine's variables, the user's notification settings, saved
+    values, auto-forwarded agent credentials, --env flags. Where the machine pays for Claude, the user's own Claude credentials stay on
     this computer unless a flag names them."""
     env = dict(machine_env or {})
+    slack = cfg.get("slack") or {}
+    for cfg_key, env_key in (("webhook", "NIGHTSHIFT_SLACK_WEBHOOK"), ("bot_token", "NIGHTSHIFT_SLACK_BOT_TOKEN"),
+                             ("channel", "NIGHTSHIFT_SLACK_CHANNEL"), (None, "NIGHTSHIFT_WEBHOOK"), (None, "NIGHTSHIFT_SLACK_API")):
+        value = os.environ.get(env_key) or slack.get(cfg_key)
+        if value:
+            env[env_key] = value
     saved = env_file_values()
     own = dict(saved)
     for key in AGENT_ENV.get(agent_kind, []):
@@ -744,15 +752,6 @@ def collect_env(agent_kind, extra, cfg, machine_env=None):
         own = {k: v for k, v in own.items() if k not in CLAUDE_SECRETS}
     env.update(own)
     env.update(read_env_flags(extra, saved))
-    slack = cfg.get("slack") or {}
-    for cfg_key, env_key in (("webhook", "NIGHTSHIFT_SLACK_WEBHOOK"), ("bot_token", "NIGHTSHIFT_SLACK_BOT_TOKEN"),
-                             ("channel", "NIGHTSHIFT_SLACK_CHANNEL")):
-        value = os.environ.get(env_key) or slack.get(cfg_key)
-        if value:
-            env.setdefault(env_key, value)
-    for key in ("NIGHTSHIFT_WEBHOOK", "NIGHTSHIFT_SLACK_API"):
-        if os.environ.get(key):
-            env.setdefault(key, os.environ[key])
     check_env(env)
     required = AGENT_REQUIRED.get(agent_kind)
     if required and not any(env.get(k) for k in required[0]):
