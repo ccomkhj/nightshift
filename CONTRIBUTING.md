@@ -14,7 +14,7 @@ python -m nightshift demo && python -m nightshift ui # try your change by hand
 The cluster tests work with any local cluster (Docker Desktop, kind, minikube). They use namespaces of their
 own (`nightshift-e2e-...`) and delete them. Run them after every change to `kube.py` or `docs/kubernetes-*.yaml`: the
 fast tests check nightshift's logic, but only a cluster checks the manifests. CI runs them on several
-Kubernetes versions, because clusters differ in what they accept.
+Kubernetes versions, because clusters differ in what they accept. It does not run `tests.test_admin` on a cluster yet.
 
 Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your real configuration.
 
