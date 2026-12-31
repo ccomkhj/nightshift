@@ -404,6 +404,11 @@ class CoreCase(unittest.TestCase):
                 self.assertTrue(all(it[k] is None or type(it[k]) in (int, float) for k in ("n", "files", "insertions", "deletions", "cost_usd")))
         self.assertNotRegex(out.getvalue(), "\x1b[^\\[]|\x1b\\[2J|\x07|\u202e")
 
+    def test_the_checks_that_the_rules_name_exist(self):
+        tests = "".join(p.read_text() for p in (REPO / "tests").glob("test_*.py"))
+        for name in re.findall(r"`(test_\w+)`", (REPO / "AGENTS.md").read_text()):
+            self.assertIn("def %s(" % name, tests, "AGENTS.md names a test that is gone: update its row")
+
     def test_what_needs_a_sandbox_or_a_cluster_is_in_the_file_that_ci_runs(self):
         for path in (REPO / "tests").glob("test_*.py"):
             if path.name not in ("test_e2e.py", "test_core.py"):

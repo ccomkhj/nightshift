@@ -41,11 +41,6 @@ Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your 
 
 ## Ground rules
 
-- No runtime dependencies, on the laptop or in the sandbox.
-- The remote machine needs only Docker, a cluster only the user's own `kubectl` access. Do not add host or cluster requirements.
-- Code outside a backend never names Docker, SSH or kubectl: it goes through the `Machine` contract in `core.py`. A new backend implements that contract and nothing else changes.
-- An option a backend cannot honour is an error, never silently ignored.
-- Every change to the loop needs a test in `tests/test_runner.py`; those tests drive the real loop with small scripted agents.
-- Adding an agent means adding a case to `agent_command()` in the runner and its credential names to `AGENT_ENV` in `core.py`.
+[AGENTS.md](AGENTS.md) lists them for people and coding agents, each with the check that enforces it.
 
 By contributing you agree that your work is licensed under Apache 2.0.
