@@ -615,7 +615,8 @@ def get_machine(name=None, cfg=None):
                 raise NightshiftError(
                     "No machine registered yet. Add a machine you can already SSH into, or a Kubernetes cluster:\n\n"
                     "    nightshift machine add mybox ubuntu@ec2-12-34-56-78.compute.amazonaws.com\n"
-                    "    nightshift cluster add mycluster --context my-kube-context\n\n"
+                    "    nightshift cluster add mycluster --context my-kube-context\n"
+                    "    nightshift cluster join FILE     (if your team has a file for its cluster)\n\n"
                     "or use --on local to run in Docker on this computer.")
             else:
                 raise NightshiftError("Several machines are registered; pick one with --on NAME (%s)"

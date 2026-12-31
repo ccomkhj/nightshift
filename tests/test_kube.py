@@ -249,6 +249,55 @@ class FakeClusterCase(unittest.TestCase):
         self.assertEqual(json.loads(self.cli("ls", "--json")), [])
         self.assertEqual(self.objects(), {})
 
+    def profile(self, text):
+        path = Path(self.tmp.name) / "team.json"
+        path.write_text(text if isinstance(text, str) else json.dumps(text))
+        return str(path)
+
+    def test_joining_registers_what_the_team_wrote_down(self):
+        team = {"name": "team", "context": "team-ctx", "namespace": "shifts", "storage_class": "standard", "node_selector": {"dedicated": "nightshift"},
+                "tolerations": [{"key": "dedicated", "operator": "Equal", "value": "nightshift", "effect": "NoSchedule"}],
+                "size": {"cpu": "4", "memory": "16Gi", "storage": "50Gi"},
+                "env": {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "eu-central-1"}, "pod_patch": {"serviceAccountName": "nightshift-bedrock"}}
+        self.assertIn("team registered", self.cli("cluster", "join", self.profile(team)))
+        saved = core.load_config()
+        self.assertEqual(saved["default_machine"], "big")                    # the first one stays the default
+        self.assertLessEqual({k: v for k, v in team.items() if k != "name"}.items(), saved["machines"]["team"].items())
+        self.cli("cluster", "join", "--default", self.profile({"name": "team", "context": "other", "image": None}))
+        saved = core.load_config()
+        self.assertEqual((saved["default_machine"], saved["machines"]["team"]["context"], saved["machines"]["team"]["env"]), ("team", "other", {}))
+
+        # and from there, a shift needs nothing but `run`
+        self.bedrock_cluster()
+        (core.home() / "env").unlink()
+        self.cli("cluster", "join", self.profile(team))
+        self.cli("run", "Look around", "--no-repo", "--done-when", "grep -q bedrock=1 seen.txt")
+        self.m = core.get_machine("team")
+        rid = core.find_run()[1]
+        self.assertEqual(self.wait_for(rid, core.TERMINAL)["status"], "succeeded")
+        pod = self.objects()["Job/nightshift-" + rid]["spec"]["template"]["spec"]
+        self.assertEqual((pod["serviceAccountName"], pod["nodeSelector"], pod["containers"][0]["resources"]["limits"]["memory"]),
+                         ("nightshift-bedrock", {"dedicated": "nightshift"}, "16Gi"))
+
+    def test_a_file_that_does_not_describe_a_cluster_registers_nothing(self):
+        before = core.load_config()
+        good = {"name": "team", "context": "ctx"}
+        for wrong, why in (("{", "JSON"), ([good], "one JSON object"), ({"context": "ctx"}, '"name" is missing'),
+                           ({"name": "team", "context": ""}, '"context" is missing'), (dict(good, contxt="x"), "unknown key contxt"),
+                           (dict(good, kind="k8s"), "unknown key kind"), (dict(good, name="local"), "'local' is built in"), (dict(good, name=3), '"name" must be'),
+                           (dict(good, tolerations={}), '"tolerations" must be a list'), (dict(good, tolerations=["x"]), '"tolerations" must be a list of objects'),
+                           (dict(good, node_selector=[]), '"node_selector" must be'), (dict(good, env={"CLAUDE_CODE_USE_BEDROCK": 1}), "CLAUDE_CODE_USE_BEDROCK"),
+                           (dict(good, env={"a b": "1"}), "a b"), (dict(good, pod_patch="x"), '"pod_patch" must be'), (dict(good, pod_patch={"container": []}), '"container"'),
+                           (dict(good, size={"cpu": "many"}), "many"), (dict(good, size={"memory": "lots"}), "lots"), (dict(good, size={"storage": "huge"}), "huge"),
+                           (dict(good, size={"gpus": "1"}), '"size" can hold'),
+                           *((dict(good, env={key: "x"}), key) for key in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"))):
+            with self.subTest(file=wrong):
+                rc, _, err = self.cli_split("cluster", "join", self.profile(wrong))
+                self.assertEqual((rc, err[:7]), (1, "error: "))
+                self.assertIn(why, err)
+        self.assertIn("none.json", self.cli_split("cluster", "join", str(Path(self.tmp.name) / "none.json"))[2])
+        self.assertEqual(core.load_config(), before)
+
     def test_a_cluster_that_refuses_the_pod_is_an_error_at_once(self):
         message = 'pods "nightshift-x" is forbidden: violates PodSecurity "restricted:latest"'
         (self.kube_dir / "refuse-pods").write_text(message)

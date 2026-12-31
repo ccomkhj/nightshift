@@ -96,7 +96,8 @@ def cmd_machine(args):
     elif args.action == "ls":
         if not cfg["machines"]:
             print("Nothing registered yet. Add a machine:  nightshift machine add NAME user@host\n"
-                  "or a Kubernetes cluster:               nightshift cluster add NAME --context CONTEXT")
+                  "or a Kubernetes cluster:               nightshift cluster add NAME --context CONTEXT\n"
+                  "or your team's cluster:                nightshift cluster join FILE")
             return
         for name in sorted(cfg["machines"]):
             star = "*" if cfg.get("default_machine") == name else " "
@@ -163,16 +164,20 @@ def parse_toleration(text):
 def cmd_cluster(args):
     from . import kube
     cfg = core.load_config()
-    check_name(args.name)
-    context = args.context or kube.current_context()
-    size = {k: v for k, v in (("cpu", args.cpu), ("memory", args.memory), ("storage", args.storage)) if v}
-    m = kube.KubeMachine(args.name, context=context, namespace=args.namespace, image=args.image,
-                         storage_class=args.storage_class, node_selector=pairs(args.node_selector, "--node-selector"),
-                         tolerations=[parse_toleration(t) for t in args.toleration], size=size,
-                         gpu_resource=args.gpu_resource)
+    if args.action == "join":
+        m = kube.read_profile(args.file)
+        check_name(m.name)
+    else:
+        check_name(args.name)
+        size = {k: v for k, v in (("cpu", args.cpu), ("memory", args.memory), ("storage", args.storage)) if v}
+        m = kube.KubeMachine(args.name, context=args.context or kube.current_context(), namespace=args.namespace, image=args.image,
+                             storage_class=args.storage_class, node_selector=pairs(args.node_selector, "--node-selector"),
+                             tolerations=[parse_toleration(t) for t in args.toleration], size=size,
+                             gpu_resource=args.gpu_resource)
     m.sandbox_size({})  # the defaults must be readable sizes
-    print("Checking cluster %s, namespace %s ..." % (bold(context), bold(m.namespace)))
-    if args.create_namespace:
+    m.volume_size({})
+    print("Checking cluster %s, namespace %s ..." % (bold(m.context), bold(m.namespace)))
+    if args.action == "add" and args.create_namespace:
         rc, _, err = m.kubectl(["create", "namespace", m.namespace])
         if rc != 0 and "AlreadyExists" not in err:
             raise NightshiftError("Could not create namespace %s:\n%s" % (m.namespace, err.strip()))
@@ -541,6 +546,9 @@ quick start:
     a.add_argument("--memory", help="default memory per sandbox (default 8Gi)")
     a.add_argument("--storage", help="default workspace volume size (default 20Gi)")
     a.add_argument("--gpu-resource", help="resource name of a GPU (default nvidia.com/gpu)")
+    a.add_argument("--default", action="store_true", help="make this the default machine")
+    a = ks.add_parser("join", help="register a cluster from a file that your team shares")
+    a.add_argument("file", metavar="FILE", help="JSON that describes the cluster (see docs/kubernetes.md)")
     a.add_argument("--default", action="store_true", help="make this the default machine")
     k.set_defaults(func=cmd_cluster)
 

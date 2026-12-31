@@ -29,6 +29,7 @@ import shlex
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from . import core
 from .core import Machine, NightshiftError
@@ -370,10 +371,13 @@ class KubeMachine(Machine):
             size["gpus"] = int(gpus)
         return size
 
+    def volume_size(self, opts):
+        return core.fmt_size(core.parse_size(opts.get("storage") or self.size.get("storage") or DEFAULT_SIZE["storage"]))
+
     def prepare(self, opts, say):
         self.reject(opts, "docker_args")
         size = self.sandbox_size(opts)
-        storage = core.fmt_size(core.parse_size(opts.get("storage") or self.size.get("storage") or DEFAULT_SIZE["storage"]))
+        storage = self.volume_size(opts)
         info = self.check()
         if not info["ok"]:
             raise NightshiftError("%s on cluster '%s'. Fix it with:\n\n    %s" % (info["status"], self.name, info["hint"]))
@@ -410,8 +414,7 @@ class KubeMachine(Machine):
         """The Secret, PersistentVolumeClaim and Job of a shift."""
         name = obj_name(run_id)
         labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id}
-        storage = core.fmt_size(core.parse_size(opts.get("storage") or self.size.get("storage") or DEFAULT_SIZE["storage"]))
-        claim = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": storage}}}
+        claim = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": self.volume_size(opts)}}}
         if self.storage_class:
             claim["storageClassName"] = self.storage_class
         return [
@@ -607,6 +610,40 @@ class KubeMachine(Machine):
 
     def remove(self, run_id):
         self.delete(["job,pod,secret,configmap,pvc", "-l", LABEL + "=" + run_id], wait=False)
+
+
+def read_profile(path):
+    """The cluster that a file for `nightshift cluster join` describes: a JSON object with a "name" and any key
+    of KubeMachine.to_dict(). Someone else wrote it, so whatever is wrong with it is an error here."""
+    def must(fine, why, *args):
+        if not fine:
+            raise NightshiftError("%s: %s" % (path, why % args))
+    try:
+        entry = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise NightshiftError("%s cannot be read as JSON: %s" % (path, exc))
+    must(isinstance(entry, dict), "it must hold one JSON object")
+    known = dict(KubeMachine("-", context="-").to_dict(), name="-")
+    del known["kind"]
+    unknown = sorted(set(entry) - set(known))
+    must(not unknown, "unknown key %s. Known are: %s", ", ".join(unknown), ", ".join(sorted(known)))
+    entry = {k: v for k, v in entry.items() if v is not None}
+    for key, value in entry.items():
+        want = type(known[key] if known[key] is not None else "")
+        must(isinstance(value, want), '"%s" must be %s', key, {str: "a text", dict: "an object", list: "a list"}[want])
+    for key in ("name", "context"):
+        must(entry.get(key), '"%s" is missing', key)
+    for key in ("node_selector", "size", "env"):
+        for k, v in entry.get(key, {}).items():
+            must(isinstance(v, str), '"%s" in "%s" must be a text, in quotes', k, key)
+    must(set(entry.get("size", {})) <= set(DEFAULT_SIZE), '"size" can hold %s', ", ".join(DEFAULT_SIZE))
+    must(all(isinstance(t, dict) for t in entry.get("tolerations", [])), '"tolerations" must be a list of objects')
+    must(isinstance(entry.get("pod_patch", {}).get("container", {}), dict), '"container" in "pod_patch" must be an object')
+    for key in core.CLAUDE_SECRETS:
+        must(key not in entry.get("env", {}), '"env" must not hold %s: everyone who gets this file can read it. Let the '
+             'cluster pay, e.g. with CLAUDE_CODE_USE_BEDROCK, or have everyone run `nightshift login`', key)
+    core.check_env(entry.get("env", {}))
+    return KubeMachine(**entry)
 
 
 def current_context():
