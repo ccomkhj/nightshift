@@ -18,14 +18,16 @@ Then tell nightshift where to run. Pick **one**:
 
 | Where | Command |
 |---|---|
+| Your team's cluster, if you were given a file for it | `nightshift cluster join FILE` |
 | Kubernetes | `nightshift cluster add big --context my-cluster --create-namespace` |
 | Kubernetes on your computer (Docker Desktop) | `nightshift cluster add big --context docker-desktop --create-namespace` |
 | A machine you can SSH into | `nightshift machine add big ubuntu@my-host` |
 | Docker on your computer | nothing to do: use `--on local` instead of `--on big` below |
 
-`kubectl config get-contexts` lists the names for `--context`. `big` is a name you choose. If
-`kubectl --context my-cluster get storageclass` marks none as `(default)`, which is common on EKS, add
-`--storage-class NAME` with one from that list, e.g. `gp2`.
+`kubectl config get-contexts` lists the names for `--context`. `big` is a name you choose. If the command says
+that the cluster has no default StorageClass, which is common on EKS, run it again with `--storage-class NAME`
+and one of the names it shows. The file of a team can make the cluster
+[pay for Claude](kubernetes.md#for-a-team); then you need no `nightshift login`.
 
 ## 2. Check that it works (one minute)
 
@@ -81,7 +83,8 @@ These act on your latest shift. Add an ID from `nightshift ls` for another one (
 
 ## Submit with kubectl instead
 
-For when you want a file to review, or a pipeline to submit. Put your login into the namespace once:
+For when you want a file to review, or a pipeline to submit. Put your login into the namespace once, unless the
+cluster [pays for Claude](kubernetes.md#for-a-team):
 
 ```bash
 kubectl --context my-cluster -n nightshift create secret generic nightshift-credentials --from-env-file=$HOME/.nightshift/env

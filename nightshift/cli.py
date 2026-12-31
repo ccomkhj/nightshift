@@ -96,7 +96,8 @@ def cmd_machine(args):
     elif args.action == "ls":
         if not cfg["machines"]:
             print("Nothing registered yet. Add a machine:  nightshift machine add NAME user@host\n"
-                  "or a Kubernetes cluster:               nightshift cluster add NAME --context CONTEXT")
+                  "or a Kubernetes cluster:               nightshift cluster add NAME --context CONTEXT\n"
+                  "or your team's cluster:                nightshift cluster join FILE")
             return
         for name in sorted(cfg["machines"]):
             star = "*" if cfg.get("default_machine") == name else " "
@@ -163,16 +164,20 @@ def parse_toleration(text):
 def cmd_cluster(args):
     from . import kube
     cfg = core.load_config()
-    check_name(args.name)
-    context = args.context or kube.current_context()
-    size = {k: v for k, v in (("cpu", args.cpu), ("memory", args.memory), ("storage", args.storage)) if v}
-    m = kube.KubeMachine(args.name, context=context, namespace=args.namespace, image=args.image,
-                         storage_class=args.storage_class, node_selector=pairs(args.node_selector, "--node-selector"),
-                         tolerations=[parse_toleration(t) for t in args.toleration], size=size,
-                         gpu_resource=args.gpu_resource)
+    if args.action == "join":
+        m = kube.read_profile(args.file)
+        check_name(m.name)
+    else:
+        check_name(args.name)
+        size = {k: v for k, v in (("cpu", args.cpu), ("memory", args.memory), ("storage", args.storage)) if v}
+        m = kube.KubeMachine(args.name, context=args.context or kube.current_context(), namespace=args.namespace, image=args.image,
+                             storage_class=args.storage_class, node_selector=pairs(args.node_selector, "--node-selector"),
+                             tolerations=[parse_toleration(t) for t in args.toleration], size=size,
+                             gpu_resource=args.gpu_resource)
     m.sandbox_size({})  # the defaults must be readable sizes
-    print("Checking cluster %s, namespace %s ..." % (bold(context), bold(m.namespace)))
-    if args.create_namespace:
+    m.volume_size({})
+    print("Checking cluster %s, namespace %s ..." % (bold(m.context), bold(m.namespace)))
+    if args.action == "add" and args.create_namespace:
         rc, _, err = m.kubectl(["create", "namespace", m.namespace])
         if rc != 0 and "AlreadyExists" not in err:
             raise NightshiftError("Could not create namespace %s:\n%s" % (m.namespace, err.strip()))
@@ -192,13 +197,17 @@ def read_pod_patch(path):
         raise NightshiftError("--pod-patch %s: %s" % (path, exc))
 
 
-def print_manifest(machine, text, secret):
-    """The manifest to stdout, what to do with it to the terminal."""
+def print_manifest(machine, text, secret, claude):
+    """The manifest to stdout, what to do with it to the terminal. `claude`: is Claude Code the agent?"""
     sys.__stdout__.write(text)
     sys.__stdout__.flush()
     kubectl = " ".join(machine.argv([]))
-    print("\n  Once, put your credentials into the namespace (after `nightshift login`):\n    " + bold(
-        "%s create secret generic %s --from-env-file=%s" % (kubectl, secret, core.home() / "env")))
+    if claude and core.pays_for_claude(machine.env):
+        print("\n  This cluster pays for Claude Code. If the shift needs other variables, put them into the namespace once:\n    " + bold(
+            "%s create secret generic %s --from-literal=NAME=VALUE" % (kubectl, secret)))
+    else:
+        print("\n  Once, put your credentials into the namespace (after `nightshift login`):\n    " + bold(
+            "%s create secret generic %s --from-env-file=%s" % (kubectl, secret, core.home() / "env")))
     print("  Submit the manifest:\n    " + bold("%s create -f FILE" % kubectl) + dim("     (or pipe it:  ... | %s create -f -)" % kubectl))
     print("  Watch it:\n    " + bold("nightshift ls") + dim("   or   ") + bold("%s get jobs,pods" % kubectl) + "\n")
 
@@ -238,7 +247,7 @@ def cmd_run(args):
             pod_patch=read_pod_patch(args.pod_patch), repo_dir=args.repo, no_repo=args.no_repo,
             iteration_timeout=args.session_timeout, manifest_secret=args.secret if args.manifest else None, say=say)
         if args.manifest:
-            return print_manifest(machine, record, args.secret)
+            return print_manifest(machine, record, args.secret, args.agent == "claude" and not args.agent_cmd)
         ok("Shift started: %s" % bold(record["id"]))
     if args.json:
         print(json.dumps(record, indent=1))
@@ -275,12 +284,12 @@ def cmd_ls(args):
     if not runs:
         print('No shifts yet. Start one:  nightshift run "..." --done-when "..."')
         return
-    print(dim("%-30s %-14s %-12s %-6s %-5s %-16s %s" % ("ID", "STATUS", "MACHINE", "DONE", "SESS", "TIME", "GOAL")))
+    print(dim("%-30s %-14s %-12s %-14s %-6s %-5s %-16s %s" % ("ID", "STATUS", "MACHINE", "OWNER", "DONE", "SESS", "TIME", "GOAL")))
     for st in runs:
         t = "%s / %s" % (fmt_dur(st.get("spent_seconds")), fmt_dur(st.get("budget_seconds"))) if st.get("budget_seconds") else "-"
         goal = (st.get("goal") or "").strip().splitlines()[0][:50] if st.get("goal") else ""
-        print("%-30s %s %-12s %-6s %-5s %-16s %s" % (st["id"], status_text(st["status"], 14), st.get("machine", ""),
-                                                 progress(st), st.get("iteration", "-"), t, goal))
+        print("%-30s %s %-12s %-14s %-6s %-5s %-16s %s" % (st["id"], status_text(st["status"], 14), st.get("machine", ""),
+                                                       st.get("owner") or "-", progress(st), st.get("iteration", "-"), t, goal))
 
 
 def print_status(st):
@@ -486,7 +495,7 @@ def cmd_demo(args):
             cpu="1", memory="1g" if scripted else "2g",  # fits a laptop's cluster too
             manifest_secret=args.secret if args.manifest else None, say=say)
         if args.manifest:
-            print_manifest(machine, record, args.secret)
+            print_manifest(machine, record, args.secret, args.agent == "claude")
             return print(dim("  Demo repository: %s\n" % repo))
         ok("Shift started: %s" % bold(record["id"]))
     print("\n  Open the dashboard:  " + bold("nightshift ui") + "\n  Or follow along:     " + bold("nightshift logs -f") + "\n")
@@ -547,6 +556,9 @@ quick start:
     a.add_argument("--memory", help="default memory per sandbox (default 8Gi)")
     a.add_argument("--storage", help="default workspace volume size (default 20Gi)")
     a.add_argument("--gpu-resource", help="resource name of a GPU (default nvidia.com/gpu)")
+    a.add_argument("--default", action="store_true", help="make this the default machine")
+    a = ks.add_parser("join", help="register a cluster from a file that your team shares")
+    a.add_argument("file", metavar="FILE", help="JSON that describes the cluster (see docs/kubernetes.md)")
     a.add_argument("--default", action="store_true", help="make this the default machine")
     k.set_defaults(func=cmd_cluster)
 

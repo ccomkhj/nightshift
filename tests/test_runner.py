@@ -10,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -241,6 +242,16 @@ class LoopCase(unittest.TestCase):
         st = self.shift("", agent=agent, checks=[{"name": "c", "cmd": "false"}])
         self.assertEqual(st["status"], "out_of_budget")
         self.assertIn("resets at", st["reason"])
+
+    def test_a_refused_cloud_account_does_not_ask_for_a_personal_token(self):
+        agent = self.claude("refuse('authentication_failed', 'not authorized to perform: bedrock:InvokeModel')")
+        with unittest.mock.patch.dict(os.environ, CLAUDE_CODE_USE_BEDROCK="1", CLAUDE_CODE_OAUTH_TOKEN=""):
+            st = self.shift("", agent=agent, checks=[{"name": "c", "cmd": "false"}])
+        self.assertEqual((st["status"], st["iteration"]), ("failed", 1))
+        self.assertIn("bedrock:InvokeModel", st["reason"])
+        self.assertIn("CLAUDE_CODE_USE_BEDROCK", st["reason"])
+        self.assertNotIn("nightshift login", st["reason"])
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", st["reason"])
 
     def test_a_refused_login_fails_at_once_and_says_what_to_do(self):
         agent = self.claude("refuse('authentication_failed', 'OAuth access token is invalid.')")

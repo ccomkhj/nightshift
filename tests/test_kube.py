@@ -65,6 +65,26 @@ class ManifestCase(unittest.TestCase):
         self.assertEqual(pod["containers"][0]["imagePullPolicy"], "Always")
         self.assertEqual(pod["containers"][0]["name"], "sandbox")
 
+    def test_a_pod_patch_is_merged_over_the_one_of_the_cluster(self):
+        m = cluster(pod_patch={"serviceAccountName": "bedrock", "priorityClassName": "low", "container": {"env": [{"name": "A", "value": "1"}]}})
+        pod = lambda opts: kube.pod_spec("x-1", dict(m.sandbox_size(opts), image="i"), m)
+        both = pod({"pod_patch": {"priorityClassName": "high", "container": {"imagePullPolicy": "Always", "env": [{"name": "B", "value": "2"}]}}})
+        self.assertEqual((both["serviceAccountName"], both["priorityClassName"]), ("bedrock", "high"))
+        self.assertEqual(both["containers"][0]["imagePullPolicy"], "Always")
+        self.assertEqual([e["name"] for e in both["containers"][0]["env"]], ["A", "B"])
+        alone = pod({})                                            # the shift before it left nothing behind
+        self.assertEqual((alone["serviceAccountName"], alone["priorityClassName"]), ("bedrock", "low"))
+        self.assertEqual([e["name"] for e in alone["containers"][0]["env"]], ["A"])
+        self.assertNotIn("imagePullPolicy", alone["containers"][0])
+
+    def test_an_entry_of_an_older_version_still_loads(self):
+        old = {"kind": "k8s", "context": "ctx", "namespace": "team", "image": None, "storage_class": None, "node_selector": {},
+               "tolerations": [], "size": {"cpu": "4"}, "gpu_resource": "nvidia.com/gpu"}
+        m = core.machine_from_config("big", old)
+        self.assertEqual((m.env, m.sandbox_size({})["cpu"], m.sandbox_size({})["pod_patch"]), ({}, "4", None))
+        new = dict(old, env={"AWS_REGION": "eu-central-1"}, pod_patch={"serviceAccountName": "bedrock"})
+        self.assertEqual(core.machine_from_config("big", new).to_dict(), new)
+
     def test_a_patch_adds_volumes_and_keeps_the_workspace(self):
         m = cluster()
         patch = {"volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "datasets"}}],
@@ -149,7 +169,7 @@ class ManifestCase(unittest.TestCase):
         self.assertIsNone(kube.classify({"job": job, "pods": [pod("Running", role="io")]})["pod"])
 
 
-class FakeClusterCase(unittest.TestCase):
+class FakeCluster(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
@@ -162,6 +182,8 @@ class FakeClusterCase(unittest.TestCase):
         self._env = dict(os.environ)
         os.environ.update(NIGHTSHIFT_HOME=str(base / "home"), FAKE_KUBE_DIR=str(self.kube_dir), NO_COLOR="1",
                           PATH=str(base / "bin") + os.pathsep + os.environ["PATH"], PYTHONPATH=str(REPO))
+        for key in (core.CLAUDE_TOKEN,) + core.CLAUDE_BILLED:
+            os.environ.pop(key, None)
         (core.home() / "env").write_text("FAKE_AGENT_PAUSE=0\n")
         self.cli("cluster", "add", "big", "--context", "ctx", "--memory", "4g")
         self.m = core.get_machine("big")
@@ -196,6 +218,8 @@ class FakeClusterCase(unittest.TestCase):
     def objects(self):
         return json.loads((self.kube_dir / "objects.json").read_text())
 
+
+class FakeClusterCase(FakeCluster):
     def test_a_whole_shift_then_a_bigger_resume(self):
         out = self.cli("demo", "--on", "big")
         self.assertIn("Sandbox size: 1 CPU, 1Gi memory, 20Gi disk", out)   # the demo is small, the volume has the default size
@@ -363,6 +387,221 @@ class FakeClusterCase(unittest.TestCase):
             self.assertNotIn("Job/nightshift-pending-2", self.objects())
         finally:
             self.m.wait_running = wait
+
+
+class TeamClusterCase(FakeCluster):
+    """What a team shares: a file that describes the cluster, who pays, and whose shift is whose."""
+
+    def profile(self, text):
+        path = Path(self.tmp.name) / "team.json"
+        path.write_text(text if isinstance(text, str) else json.dumps(text))
+        return str(path)
+
+    def configure(self, **entry):
+        """Change the cluster's entry in config.json."""
+        cfg = core.load_config()
+        cfg["machines"]["big"].update(entry)
+        core.save_config(cfg)
+        self.m = core.get_machine("big")
+
+    def bedrock_cluster(self):
+        """A cluster that pays for Claude, a user who has a token too, and a `claude` that writes down what it got."""
+        self.configure(env={"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "eu-central-1", "PRICE": "$(HOME)$"})
+        core.save_env_value(core.CLAUDE_TOKEN, "sk-ant-oat01-personal")
+        claude = Path(self.tmp.name) / "bin" / "claude"
+        claude.write_text('#!/bin/sh\necho "token=$CLAUDE_CODE_OAUTH_TOKEN bedrock=$CLAUDE_CODE_USE_BEDROCK region=$AWS_REGION price=$PRICE" >> seen.txt\n')
+        claude.chmod(0o755)
+
+    def claude_shift(self, **kw):
+        """One session of Claude. The check passes when Claude got the user's token."""
+        return core.launch(self.m, "Look around", checks=["grep -q token=sk seen.txt"], max_iterations=1, no_repo=True,
+                           extra_spec={"no_summary": True}, say=lambda m: None, **kw)
+
+    def seen(self, rid):
+        self.wait_for(rid, core.TERMINAL)
+        return self.m.read_file(rid, "workspace/seen.txt").splitlines()
+
+    def git_email(self, email):
+        os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="user.email", GIT_CONFIG_VALUE_0=email)
+
+    def test_joining_registers_what_the_team_wrote_down(self):
+        team = {"name": "team", "context": "team-ctx", "namespace": "shifts", "storage_class": "standard", "node_selector": {"dedicated": "nightshift"},
+                "tolerations": [{"key": "dedicated", "operator": "Equal", "value": "nightshift", "effect": "NoSchedule"}],
+                "size": {"cpu": "4", "memory": "16Gi", "storage": "50Gi"},
+                "env": {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "eu-central-1"}, "pod_patch": {"serviceAccountName": "nightshift-bedrock"}}
+        self.assertIn("team registered", self.cli("cluster", "join", self.profile(team)))
+        saved = core.load_config()
+        self.assertEqual(saved["default_machine"], "big")                    # the first one stays the default
+        self.assertLessEqual({k: v for k, v in team.items() if k != "name"}.items(), saved["machines"]["team"].items())
+        self.cli("cluster", "join", "--default", self.profile({"name": "team", "context": "other", "image": None}))
+        saved = core.load_config()
+        self.assertEqual((saved["default_machine"], saved["machines"]["team"]["context"], saved["machines"]["team"]["env"]), ("team", "other", {}))
+
+        # and from there, a shift needs nothing but `run`
+        self.bedrock_cluster()
+        (core.home() / "env").unlink()
+        self.cli("cluster", "join", self.profile(team))
+        self.cli("run", "Look around", "--no-repo", "--done-when", "grep -q bedrock=1 seen.txt")
+        self.m = core.get_machine("team")
+        rid = core.find_run()[1]
+        self.assertEqual(self.wait_for(rid, core.TERMINAL)["status"], "succeeded")
+        pod = self.objects()["Job/nightshift-" + rid]["spec"]["template"]["spec"]
+        self.assertEqual((pod["serviceAccountName"], pod["nodeSelector"], pod["containers"][0]["resources"]["limits"]["memory"]),
+                         ("nightshift-bedrock", {"dedicated": "nightshift"}, "16Gi"))
+
+    def test_a_file_that_does_not_describe_a_cluster_registers_nothing(self):
+        before = core.load_config()
+        good = {"name": "team", "context": "ctx"}
+        for wrong, why in (("{", "JSON"), ([good], "one JSON object"), ({"context": "ctx"}, '"name" is missing'),
+                           ({"name": "team", "context": ""}, '"context" is missing'), (dict(good, contxt="x"), "unknown key contxt"),
+                           (dict(good, kind="k8s"), "unknown key kind"), (dict(good, name="local"), "'local' is built in"), (dict(good, name=3), '"name" must be'),
+                           *((dict(good, namespace=n), '"namespace" must be') for n in ("--kubeconfig=k.yaml", "-n", "Team", "a/b", "a\n", "x" * 64, "")),
+                           *((dict(good, pod_patch={"container": {"env": [{"name": key, "value": "1"}]}}), key) for key in (core.CLAUDE_TOKEN,) + core.CLAUDE_BILLED),
+                           (dict(good, pod_patch={"container": {"env": ["x"]}}), '"env" in "pod_patch"'),
+                           (dict(good, tolerations={}), '"tolerations" must be a list'), (dict(good, tolerations=["x"]), '"tolerations" must be a list of objects'),
+                           (dict(good, node_selector=[]), '"node_selector" must be'), (dict(good, env={"CLAUDE_CODE_USE_BEDROCK": 1}), "CLAUDE_CODE_USE_BEDROCK"),
+                           (dict(good, env={"a b": "1"}), "a b"), (dict(good, pod_patch="x"), '"pod_patch" must be'), (dict(good, pod_patch={"container": []}), '"container"'),
+                           (dict(good, size={"cpu": "many"}), "many"), (dict(good, size={"memory": "lots"}), "lots"), (dict(good, size={"storage": "huge"}), "huge"),
+                           (dict(good, size={"gpus": "1"}), '"size" can hold'),
+                           *((dict(good, env={key: "x"}), key) for key in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"))):
+            with self.subTest(file=wrong):
+                rc, _, err = self.cli_split("cluster", "join", self.profile(wrong))
+                self.assertEqual((rc, err[:7]), (1, "error: "))
+                self.assertIn(why, err)
+        self.assertIn("none.json", self.cli_split("cluster", "join", str(Path(self.tmp.name) / "none.json"))[2])
+        self.assertEqual(core.load_config(), before)
+
+    def test_check_finds_a_cluster_that_is_too_old(self):
+        for version, fine in (("v1.30.9", False), ("v1.30.14-eks-609cc31", False), ("v1.9.0", False), ("1.29+", False), ("v1.31.0", True),
+                              ("v1.36.7-eks-609cc31", True), ("v1.33.4+k3s1", True), ("v2.0.0", True)):
+            (self.kube_dir / "server-version").write_text(version)
+            info = self.m.check()
+            self.assertEqual((info["ok"], version in info["status"]), (fine, True), info)
+            self.assertEqual("1.31" in info["hint"], not fine)
+        (self.kube_dir / "server-version").write_text("v1.30.9")
+        rc, _, err = self.cli_split("run", "--on", "big", "--no-repo", "--agent-cmd", "true", "--goal", "x")
+        self.assertEqual(rc, 1)
+        self.assertIn("too old", err)
+        self.assertEqual(json.loads(self.cli("ls", "--json")), [])
+
+    def test_check_finds_a_cluster_where_no_volume_can_be_created(self):
+        for classes, configured, status in (
+                ('{"gp2": false, "gp3": false}', None, "no default StorageClass"), ('{"gp2": true, "gp3": false}', "gp4", None),
+                ("{}", None, "no default StorageClass"), ('{"gp2": false, "gp3": true}', None, None), ('{"gp2": false}', "gp2", None),
+                ("", None, None), ("", "gp4", None)):                       # may not be listed: nothing to say
+            with self.subTest(classes=classes, configured=configured):
+                (self.kube_dir / "storage-classes").write_text(classes)
+                self.configure(storage_class=configured)
+                info = self.m.check()
+                self.assertEqual(info["ok"], status is None, info)
+                self.assertEqual("no StorageClass gp4" in info["facts"], bool(classes) and configured == "gp4")   # may be a volume made by hand
+                if status:
+                    self.assertIn(status, info["status"])
+                    for name in json.loads(classes):
+                        self.assertIn(name, info["hint"])
+                    self.assertTrue(info["hint"])
+
+    def test_no_personal_token_reaches_a_cluster_that_pays(self):
+        self.bedrock_cluster()
+        core.save_env_value("ANTHROPIC_API_KEY", "sk-personal")
+        core.save_env_value("AWS_REGION", "eu-west-1")
+        rid = self.claude_shift()["id"]
+        secret = self.objects()["Secret/nightshift-" + rid]["stringData"]
+        self.assertEqual((secret["CLAUDE_CODE_USE_BEDROCK"], secret["AWS_REGION"]), ("1", "eu-west-1"))   # the user's own value wins
+        self.assertNotIn("personal", (self.kube_dir / "objects.json").read_text())
+        self.assertEqual(self.seen(rid), ["token= bedrock=1 region=eu-west-1 price=$(HOME)$"])
+
+        rid = self.claude_shift(env=["CLAUDE_CODE_OAUTH_TOKEN"])["id"]       # asked for by name
+        self.assertEqual(self.objects()["Secret/nightshift-" + rid]["stringData"][core.CLAUDE_TOKEN], "sk-ant-oat01-personal")
+        self.assertEqual(self.seen(rid), ["token=sk-ant-oat01-personal bedrock= region=eu-west-1 price=$(HOME)$"])
+
+    def test_a_key_that_is_asked_for_by_name_pays_instead_of_the_cluster(self):
+        self.bedrock_cluster()
+        claude = Path(self.tmp.name) / "bin" / "claude"
+        claude.write_text('#!/bin/sh\necho "key=$ANTHROPIC_API_KEY bedrock=${CLAUDE_CODE_USE_BEDROCK-unset}" >> seen.txt\n')
+        rid = self.claude_shift(env=["ANTHROPIC_API_KEY=sk-mine"])["id"]
+        self.assertEqual(self.seen(rid), ["key=sk-mine bedrock=unset"])
+        rid = self.claude_shift()["id"]
+        self.assertEqual(self.seen(rid), ["key= bedrock=1"])
+        self.m.resume(rid, "5m", {"env": core.read_env_flags(["ANTHROPIC_API_KEY=sk-mine"], {})})
+        self.assertEqual(self.seen(rid)[1:], ["key=sk-mine bedrock=unset"])
+
+    def test_the_way_to_set_an_image_does_not_drop_the_settings_of_a_team(self):
+        with self.assertRaises(core.NightshiftError) as caught:
+            self.m.resolve_image(None, "FROM x", True, print)
+        self.assertNotIn("cluster add big --image", str(caught.exception))   # it would replace the whole entry
+        self.assertIn('"image" in the file', str(caught.exception))
+
+    def test_a_manifest_for_a_cluster_that_pays_ignores_a_token_in_the_shared_secret(self):
+        self.bedrock_cluster()
+        self.m.create([{"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "team"},
+                        "stringData": {core.CLAUDE_TOKEN: "sk-ant-oat01-old", "CLAUDE_CODE_USE_BEDROCK": ""}}], "test")
+        text = self.claude_shift(manifest_secret="team")
+        self.assertNotIn("sk-ant-oat01", text)
+        job = [o for o in map(json.loads, text.split("---\n")[1:]) if o["kind"] == "Job"][0]
+        self.assertIs(job["spec"]["template"]["spec"]["containers"][0]["envFrom"][0]["secretRef"]["optional"], True)
+        self.m.must(["create", "-f", "-"], "test", stdin=text.encode())
+        rid = job["metadata"]["labels"][kube.LABEL]
+        self.assertEqual(self.seen(rid), ["token= bedrock=1 region=eu-central-1 price=$(HOME)$"])
+
+        self.configure(env={})                                   # a teammate whose entry has no such variables
+        self.m.resume(rid, "5m", {"env": {core.CLAUDE_TOKEN: "sk-ant-oat01-new"}})
+        self.assertEqual(self.seen(rid)[1:], ["token=sk-ant-oat01-new bedrock= region=eu-central-1 price=$(HOME)$"])
+
+    def test_how_to_submit_a_manifest_never_uploads_the_token_to_a_cluster_that_pays(self):
+        manifest = ["run", "--on", "big", "--no-repo", "--goal", "x", "--manifest"]
+        self.assertIn("--from-env-file", self.cli_split(*manifest)[2])
+        self.bedrock_cluster()
+        self.assertNotIn("--from-env-file", self.cli_split(*manifest)[2])
+        self.assertIn("--from-env-file", self.cli_split(*manifest, "--agent", "codex")[2])   # the cluster does not pay for others
+
+    def test_a_resumed_shift_keeps_its_pod(self):
+        self.configure(pod_patch={"serviceAccountName": "before"})
+        rid = core.launch(self.m, "x", agent_cmd="true", checks=["false"], max_iterations=1, no_repo=True,
+                          extra_spec={"no_summary": True}, say=lambda m: None)["id"]
+        self.wait_for(rid, core.TERMINAL)
+        self.configure(pod_patch={"serviceAccountName": "after", "priorityClassName": "low"})
+        self.m.resume(rid)
+        pod = self.objects()["Job/nightshift-" + rid]["spec"]["template"]["spec"]
+        self.assertEqual((pod["serviceAccountName"], pod.get("priorityClassName")), ("before", None))
+
+    def test_a_shift_keeps_the_name_of_the_person_who_started_it(self):
+        self.git_email("ada.lovelace+work@example.com")
+        rid = core.launch(self.m, "x", agent_cmd="true", checks=["false"], max_iterations=1, no_repo=True,
+                          extra_spec={"no_summary": True}, say=lambda m: None)["id"]
+        self.wait_for(rid, core.TERMINAL)
+        self.m.sh(rid, "sed -i.bak 's/^{/{\"owner\": \"mallory\",/' state.json")   # what the sandbox says about it does not count
+        self.assertIn("mallory", self.m.read_file(rid, "state.json"))
+        self.assertEqual(self.m.get_state(rid)["owner"], "ada.lovelace-work")
+        labels = lambda: {k: o["metadata"]["labels"].get("nightshift.owner") for k, o in self.objects().items()}
+        self.assertEqual({k.split("/")[0] for k in labels()}, {"Secret", "PersistentVolumeClaim", "Job", "Pod"})
+        self.assertIn("Pod/nightshift-%s-io" % rid, labels())
+        self.assertEqual(set(labels().values()), {"ada.lovelace-work"})
+        self.assertRegex(self.cli("ls"), r"OWNER(.|\n)* ada\.lovelace-work ")
+
+        self.git_email("bob@example.com")                                    # a teammate continues it
+        self.m.resume(rid)
+        self.assertEqual(set(labels().values()), {"ada.lovelace-work"})
+        self.assertEqual(json.loads(self.cli("ls", "--json"))[0]["owner"], "ada.lovelace-work")
+
+    def test_a_shift_of_an_older_version_has_no_owner(self):
+        size = dict(self.m.sandbox_size({}), image="img")
+        (self.kube_dir / "volumes" / "nightshift-old").mkdir(parents=True)
+        self.m.create([{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {
+            "name": "nightshift-old", "labels": {kube.LABEL: "old"}, "annotations": {kube.ANN_SIZE: json.dumps(size)}}}], "test")
+        self.assertIsNone(json.loads(self.cli("ls", "--json"))[0]["owner"])
+        self.assertRegex(self.cli("ls"), r"\nold +lost +big +- ")
+        self.m.resume("old")
+        self.assertNotIn("nightshift.owner", (self.kube_dir / "objects.json").read_text())
+
+    def test_the_owner_is_always_a_valid_label(self):
+        os.environ["LOGNAME"] = "login-name"
+        for email, owner in (("a@example.com", "a"), ("_.x y._@example.com", "x-y"), ("a" * 62 + "-b@example.com", "a" * 62),
+                             ("\u00fc@example.com", "login-name"), ("", "login-name")):
+            self.git_email(email)
+            text = core.launch(self.m, "x", agent_cmd="true", no_repo=True, manifest_secret="s", say=lambda m: None)
+            for obj in map(json.loads, text.split("---\n")[1:]):            # ConfigMap, PersistentVolumeClaim, Job
+                self.assertEqual(obj["metadata"]["labels"]["nightshift.owner"], owner)
 
 
 if __name__ == "__main__":

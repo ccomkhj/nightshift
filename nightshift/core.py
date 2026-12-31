@@ -33,8 +33,10 @@ LOST = "the sandbox is not running (try `nightshift resume`)"
 CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # the user's Claude subscription, see login.py
 # Other ways to pay for Claude Code. They are never picked up from the shell, only from an explicit --env:
 # Claude Code prefers them to the subscription, so an exported API key would silently be billed per use.
-CLAUDE_BILLED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
-                 "CLAUDE_CODE_USE_FOUNDRY")
+CLAUDE_CLOUDS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+CLAUDE_BILLED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") + CLAUDE_CLOUDS
+# a person's or an account's own secret, unlike the switches to a cloud provider above
+CLAUDE_SECRETS = (CLAUDE_TOKEN, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 # credentials forwarded into the sandbox automatically when present locally
 AGENT_ENV = {
@@ -193,6 +195,7 @@ def finish_state(st, run_id, machine, alive, lost_reason=LOST, starting_ok=True)
     st["id"] = run_id
     st.setdefault("status", "starting")
     st["machine"] = machine
+    st["owner"] = None   # a machine that several people use may know it
     st["alive"] = alive
     stale = st["status"] not in TERMINAL and st["status"] != "lost" and not alive
     if stale and (st["status"] != "starting" or not starting_ok):
@@ -212,6 +215,7 @@ class Machine:
 
     def __init__(self, name):
         self.name = name
+        self.env = {}   # variables every sandbox of this machine gets, unless the user sets them otherwise
 
     # ---- implemented by a backend -------------------------------------------
 
@@ -612,7 +616,8 @@ def get_machine(name=None, cfg=None):
                 raise NightshiftError(
                     "No machine registered yet. Add a machine you can already SSH into, or a Kubernetes cluster:\n\n"
                     "    nightshift machine add mybox ubuntu@ec2-12-34-56-78.compute.amazonaws.com\n"
-                    "    nightshift cluster add mycluster --context my-kube-context\n\n"
+                    "    nightshift cluster add mycluster --context my-kube-context\n"
+                    "    nightshift cluster join FILE     (if your team has a file for its cluster)\n\n"
                     "or use --on local to run in Docker on this computer.")
             else:
                 raise NightshiftError("Several machines are registered; pick one with --on NAME (%s)"
@@ -708,8 +713,10 @@ def read_env_flags(flags, saved):
         if value is None:
             raise NightshiftError("--env %s: that variable is not set in your shell" % name)
         env[name] = value
-    if any(env.get(k) for k in CLAUDE_BILLED):
+    if pays_for_claude(env):
         env.setdefault(CLAUDE_TOKEN, "")  # asked for by name, so it replaces the subscription
+        if not any(env.get(k) for k in CLAUDE_CLOUDS):
+            env.update(dict.fromkeys(CLAUDE_CLOUDS, ""))  # ... and a cloud account, which Claude Code would prefer to a key
     check_env(env)
     return env
 
@@ -720,24 +727,31 @@ def check_env(env):
             raise NightshiftError("Environment variable %s cannot be passed to the sandbox (bad name or multi-line value)" % k)
 
 
-def collect_env(agent_kind, extra, cfg):
-    """Environment for the sandbox: saved values, auto-forwarded agent credentials, --env flags."""
-    env = {}
-    saved = env_file_values()
-    env.update(saved)
-    for key in AGENT_ENV.get(agent_kind, []):
-        if os.environ.get(key):
-            env[key] = os.environ[key]
-    env.update(read_env_flags(extra, saved))
+def pays_for_claude(env):
+    """Does this environment pay for Claude Code in another way than with the user's subscription?"""
+    return any(env.get(k) for k in CLAUDE_BILLED)
+
+
+def collect_env(agent_kind, extra, cfg, machine_env=None):
+    """Environment for the sandbox. Later wins: the machine's variables, the user's notification settings, saved
+    values, auto-forwarded agent credentials, --env flags. Where the machine pays for Claude, the user's own Claude credentials stay on
+    this computer unless a flag names them."""
+    env = dict(machine_env or {})
     slack = cfg.get("slack") or {}
     for cfg_key, env_key in (("webhook", "NIGHTSHIFT_SLACK_WEBHOOK"), ("bot_token", "NIGHTSHIFT_SLACK_BOT_TOKEN"),
-                             ("channel", "NIGHTSHIFT_SLACK_CHANNEL")):
+                             ("channel", "NIGHTSHIFT_SLACK_CHANNEL"), (None, "NIGHTSHIFT_WEBHOOK"), (None, "NIGHTSHIFT_SLACK_API")):
         value = os.environ.get(env_key) or slack.get(cfg_key)
         if value:
-            env.setdefault(env_key, value)
-    for key in ("NIGHTSHIFT_WEBHOOK", "NIGHTSHIFT_SLACK_API"):
+            env[env_key] = value
+    saved = env_file_values()
+    own = dict(saved)
+    for key in AGENT_ENV.get(agent_kind, []):
         if os.environ.get(key):
-            env.setdefault(key, os.environ[key])
+            own[key] = os.environ[key]
+    if pays_for_claude(env):
+        own = {k: v for k, v in own.items() if k not in CLAUDE_SECRETS}
+    env.update(own)
+    env.update(read_env_flags(extra, saved))
     check_env(env)
     required = AGENT_REQUIRED.get(agent_kind)
     if required and not any(env.get(k) for k in required[0]):
@@ -778,7 +792,7 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
         raise NightshiftError("--manifest needs a cluster: pass --on CLUSTER (see `nightshift cluster add`).")
     if manifest_secret and env:
         raise NightshiftError("A manifest contains no credentials or other variables: put them into the Secret %s." % manifest_secret)
-    sandbox_env = {} if manifest_secret else collect_env(kind, env, cfg)
+    sandbox_env = {} if manifest_secret else collect_env(kind, env, cfg, machine.env)
     run_id = make_run_id(goal)
     opts = {k: v for k, v in (("cpu", cpu), ("memory", memory), ("gpus", gpus), ("storage", storage),
                               ("docker_args", list(docker_args or [])), ("pod_patch", pod_patch)) if v}
@@ -825,7 +839,8 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
             if pack:
                 tar.add(str(tmp / "repo.bundle"), arcname="repo.bundle")
         if manifest_secret:
-            return machine.manifest(run_id, archive, {"name": manifest_secret, "optional": kind == "custom"}, tag, opts)
+            optional = kind == "custom" or (kind == "claude" and pays_for_claude(machine.env))
+            return machine.manifest(run_id, archive, {"name": manifest_secret, "optional": optional}, tag, opts)
         machine.start(run_id, archive, sandbox_env, tag, opts, say)
 
     record = {"id": run_id, "machine": machine.name, "goal": goal, "created_at": time.time(), "image": tag,

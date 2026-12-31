@@ -9,7 +9,10 @@ tests/test_e2e.py on a kind cluster does that.
 Knobs, as files in $FAKE_KUBE_DIR:
   hold-pods     new shift pods stay Pending (no node yet)
   refuse-pods   a policy or quota forbids new pods; the file holds the message
+  server-version    what the server says it is (default v1.31.0-fake)
+  storage-classes   a JSON object of name: is it the default (default {"standard": true}); empty: the user may not list them
 """
+import base64
 import fcntl
 import json
 import os
@@ -30,6 +33,10 @@ def load():
 
 def save(db):
     DB.write_text(json.dumps(db, indent=1))
+
+
+def knob(name, default):
+    return (ROOT / name).read_text() if (ROOT / name).exists() else default
 
 
 def vol(claim):
@@ -69,7 +76,14 @@ def start_pod(db, job):
         (d / "workspace").mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, NIGHTSHIFT_ROOT=str(d), NIGHTSHIFT_WORKSPACE=str(d / "workspace"))
         env.update((db.get("Secret/" + cont["envFrom"][0]["secretRef"]["name"]) or {}).get("stringData") or {})
+        env.update({e["name"]: e["value"].replace("$$", "$") for e in cont.get("env") or []})
         cmd = [a.replace("/nightshift", str(d)).replace("python3", sys.executable) for a in cont["command"]]
+        for config in [v["configMap"]["name"] for v in tpl["spec"]["volumes"] if "configMap" in v]:
+            files = ROOT / "configmaps" / config
+            files.mkdir(parents=True, exist_ok=True)
+            for file_name, data in db["ConfigMap/" + config]["binaryData"].items():
+                (files / file_name).write_bytes(base64.b64decode(data))
+            cmd = [a.replace("/upload/", "%s/" % files) for a in cmd]
         # the whole process group gets SIGTERM, as a container does; the wrapper outlives it to record the exit code
         wrapper = ("trap : TERM; \"$@\" & c=$!; wait $c; r=$?; while kill -0 $c 2>/dev/null; do wait $c; r=$?; done; "
                    "echo $r > %s" % exit_file(pod_name))
@@ -166,7 +180,7 @@ def main(argv):
     db = reconcile(refresh(load()))
     try:
         if verb == "version":
-            print(json.dumps({"serverVersion": {"gitVersion": "v1.31.0-fake"}}))
+            print(json.dumps({"serverVersion": {"gitVersion": knob("server-version", "v1.31.0-fake")}}))
         elif verb == "auth":
             return 0
         elif verb == "config":
@@ -176,6 +190,13 @@ def main(argv):
         elif verb == "get" and args[1] == "events":
             refuse = ROOT / "refuse-pods"
             print(json.dumps({"items": [{"message": "Error creating: " + refuse.read_text()}] if refuse.exists() else []}))
+        elif verb == "get" and args[1] == "storageclasses":
+            classes = knob("storage-classes", '{"standard": true}')
+            if not classes:
+                sys.stderr.write("Error from server (Forbidden): storageclasses.storage.k8s.io is forbidden\n")
+                return 1
+            print(json.dumps({"items": [{"metadata": {"name": name, "annotations": {
+                "storageclass.kubernetes.io/is-default-class": json.dumps(default)}}} for name, default in json.loads(classes).items()]}))
         elif verb == "get" and args[1] == "nodes":
             print(json.dumps({"items": []}))
         elif verb == "get":
