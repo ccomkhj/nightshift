@@ -84,6 +84,16 @@ class CoreCase(unittest.TestCase):
         self.assertEqual(env[core.CLAUDE_TOKEN], "sk-ant-oat01-shell")
         self.assertIn("your Claude subscription", core.claude_login(env))
 
+    def test_the_users_own_notifications_win_over_those_of_a_machine(self):
+        cfg = core.load_config()
+        cfg["slack"] = {"webhook": "https://mine"}
+        os.environ["NIGHTSHIFT_WEBHOOK"] = "https://mine-too"
+        machine = {"NIGHTSHIFT_SLACK_WEBHOOK": "https://team", "NIGHTSHIFT_SLACK_CHANNEL": "CTEAM", "NIGHTSHIFT_WEBHOOK": "https://team"}
+        self.assertEqual(core.collect_env("custom", [], cfg, machine), {
+            "NIGHTSHIFT_SLACK_WEBHOOK": "https://mine", "NIGHTSHIFT_SLACK_CHANNEL": "CTEAM", "NIGHTSHIFT_WEBHOOK": "https://mine-too"})
+        env = core.collect_env("custom", ["NIGHTSHIFT_SLACK_WEBHOOK=https://flag"], cfg, machine)
+        self.assertEqual(env["NIGHTSHIFT_SLACK_WEBHOOK"], "https://flag")
+
     def test_login_picks_the_token_out_of_the_terminal_and_saves_it(self):
         token = "sk-ant-oat01-" + "Ab3_-" * 19
         fake = Path(self.tmp.name) / "bin" / "claude"

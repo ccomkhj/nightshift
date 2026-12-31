@@ -455,6 +455,9 @@ class TeamClusterCase(FakeCluster):
         for wrong, why in (("{", "JSON"), ([good], "one JSON object"), ({"context": "ctx"}, '"name" is missing'),
                            ({"name": "team", "context": ""}, '"context" is missing'), (dict(good, contxt="x"), "unknown key contxt"),
                            (dict(good, kind="k8s"), "unknown key kind"), (dict(good, name="local"), "'local' is built in"), (dict(good, name=3), '"name" must be'),
+                           *((dict(good, namespace=n), '"namespace" must be') for n in ("--kubeconfig=k.yaml", "-n", "Team", "a/b", "a\n", "x" * 64, "")),
+                           *((dict(good, pod_patch={"container": {"env": [{"name": key, "value": "1"}]}}), key) for key in (core.CLAUDE_TOKEN,) + core.CLAUDE_BILLED),
+                           (dict(good, pod_patch={"container": {"env": ["x"]}}), '"env" in "pod_patch"'),
                            (dict(good, tolerations={}), '"tolerations" must be a list'), (dict(good, tolerations=["x"]), '"tolerations" must be a list of objects'),
                            (dict(good, node_selector=[]), '"node_selector" must be'), (dict(good, env={"CLAUDE_CODE_USE_BEDROCK": 1}), "CLAUDE_CODE_USE_BEDROCK"),
                            (dict(good, env={"a b": "1"}), "a b"), (dict(good, pod_patch="x"), '"pod_patch" must be'), (dict(good, pod_patch={"container": []}), '"container"'),
@@ -483,7 +486,7 @@ class TeamClusterCase(FakeCluster):
 
     def test_check_finds_a_cluster_where_no_volume_can_be_created(self):
         for classes, configured, status in (
-                ('{"gp2": false, "gp3": false}', None, "no default StorageClass"), ('{"gp2": true, "gp3": false}', "gp4", "gp4 does not exist"),
+                ('{"gp2": false, "gp3": false}', None, "no default StorageClass"), ('{"gp2": true, "gp3": false}', "gp4", None),
                 ("{}", None, "no default StorageClass"), ('{"gp2": false, "gp3": true}', None, None), ('{"gp2": false}', "gp2", None),
                 ("", None, None), ("", "gp4", None)):                       # may not be listed: nothing to say
             with self.subTest(classes=classes, configured=configured):
@@ -491,6 +494,7 @@ class TeamClusterCase(FakeCluster):
                 self.configure(storage_class=configured)
                 info = self.m.check()
                 self.assertEqual(info["ok"], status is None, info)
+                self.assertEqual("no StorageClass gp4" in info["facts"], bool(classes) and configured == "gp4")   # may be a volume made by hand
                 if status:
                     self.assertIn(status, info["status"])
                     for name in json.loads(classes):
@@ -510,6 +514,23 @@ class TeamClusterCase(FakeCluster):
         rid = self.claude_shift(env=["CLAUDE_CODE_OAUTH_TOKEN"])["id"]       # asked for by name
         self.assertEqual(self.objects()["Secret/nightshift-" + rid]["stringData"][core.CLAUDE_TOKEN], "sk-ant-oat01-personal")
         self.assertEqual(self.seen(rid), ["token=sk-ant-oat01-personal bedrock= region=eu-west-1 price=$(HOME)$"])
+
+    def test_a_key_that_is_asked_for_by_name_pays_instead_of_the_cluster(self):
+        self.bedrock_cluster()
+        claude = Path(self.tmp.name) / "bin" / "claude"
+        claude.write_text('#!/bin/sh\necho "key=$ANTHROPIC_API_KEY bedrock=${CLAUDE_CODE_USE_BEDROCK-unset}" >> seen.txt\n')
+        rid = self.claude_shift(env=["ANTHROPIC_API_KEY=sk-mine"])["id"]
+        self.assertEqual(self.seen(rid), ["key=sk-mine bedrock=unset"])
+        rid = self.claude_shift()["id"]
+        self.assertEqual(self.seen(rid), ["key= bedrock=1"])
+        self.m.resume(rid, "5m", {"env": core.read_env_flags(["ANTHROPIC_API_KEY=sk-mine"], {})})
+        self.assertEqual(self.seen(rid)[1:], ["key=sk-mine bedrock=unset"])
+
+    def test_the_way_to_set_an_image_does_not_drop_the_settings_of_a_team(self):
+        with self.assertRaises(core.NightshiftError) as caught:
+            self.m.resolve_image(None, "FROM x", True, print)
+        self.assertNotIn("cluster add big --image", str(caught.exception))   # it would replace the whole entry
+        self.assertIn('"image" in the file', str(caught.exception))
 
     def test_a_manifest_for_a_cluster_that_pays_ignores_a_token_in_the_shared_secret(self):
         self.bedrock_cluster()
@@ -532,6 +553,7 @@ class TeamClusterCase(FakeCluster):
         self.assertIn("--from-env-file", self.cli_split(*manifest)[2])
         self.bedrock_cluster()
         self.assertNotIn("--from-env-file", self.cli_split(*manifest)[2])
+        self.assertIn("--from-env-file", self.cli_split(*manifest, "--agent", "codex")[2])   # the cluster does not pay for others
 
     def test_a_resumed_shift_keeps_its_pod(self):
         self.configure(pod_patch={"serviceAccountName": "before"})

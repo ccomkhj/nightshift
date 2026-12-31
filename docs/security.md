@@ -6,8 +6,8 @@ exactly what the boundary is:
 - **Filesystem and processes:** the agent runs as a non-root user inside a Docker container. It
   sees its workspace and its run directory, not the host. It has sudo *inside the container*.
 - **Your secrets:** the sandbox receives a git bundle, not your credentials. No SSH keys, no
-  GitHub token, no cloud credentials, unless you pass them with `--env`. The agent's own login
-  is in the sandbox by necessity.
+  GitHub token, no cloud credentials, unless you pass them with `--env` or the cluster you use
+  [adds them to every shift](kubernetes.md#for-a-team). The agent's own login is in the sandbox by necessity.
 - **Issues:** a GitHub or Linear issue is read on your computer, and only its text is sent. The agent does what
   that text says, so read an issue first if a stranger could have written it.
 - **Your repository:** the agent cannot push anywhere. Its work stays on a branch in the sandbox
