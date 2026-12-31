@@ -23,8 +23,10 @@ docs/kubernetes-namespace.yaml is a namespace with the least a user of this back
 """
 import base64
 import copy
+import getpass
 import gzip
 import json
+import re
 import shlex
 import threading
 import time
@@ -36,7 +38,8 @@ from .core import Machine, NightshiftError
 
 LABEL = "nightshift.run"           # value: the shift id
 ROLE = "nightshift.role"           # "shift" (the Job's pods) or "io"
-ANN_SIZE = "nightshift.dev/sandbox"  # on the PVC: {"image", "cpu", "memory", "gpus", "pod_patch", "secret", "env"}
+OWNER = "nightshift.owner"         # who started the shift. It tells people apart, it does not keep anyone out
+ANN_SIZE = "nightshift.dev/sandbox"  # on the PVC: {"image", "cpu", "memory", "gpus", "pod_patch", "owner", "secret", "env"}
 ANN_STATE = "nightshift.dev/state"   # on the PVC: compact state of a shift whose pod is gone
 DEFAULT_SIZE = {"cpu": "2", "memory": "8Gi", "storage": "20Gi"}
 DEFAULT_IMAGE_REPO = "ghcr.io/ccomkhj/nightshift-sandbox"
@@ -64,6 +67,30 @@ BAD_IMAGE = ("ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNe
 
 def obj_name(run_id):
     return "nightshift-" + run_id
+
+
+def labels_of(run_id, size, role=None):
+    """The labels of an object of a shift. `size` is the ANN_SIZE record; one of an older version has no owner."""
+    labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id}
+    if role:
+        labels[ROLE] = role
+    if size.get("owner"):
+        labels[OWNER] = size["owner"]
+    return labels
+
+
+def current_user():
+    """The name of the user as a label value: from their git email, else from their login. None if there is neither."""
+    try:
+        email = core.run_argv(["git", "config", "user.email"], timeout=20)[1]
+    except NightshiftError:   # no git here
+        email = ""
+    try:
+        login = getpass.getuser()
+    except (ImportError, KeyError, OSError):   # an account without a name, e.g. in a container
+        login = ""
+    valid = [re.sub(r"[^A-Za-z0-9._-]+", "-", name)[:63].strip("-._") for name in (email.strip().split("@")[0], login)]
+    return next((name for name in valid if name), None)
 
 
 def merge(base, patch):
@@ -128,9 +155,8 @@ def pod_spec(run_id, size, cluster):
 
 
 def job_manifest(run_id, size, cluster):
-    labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id}
     return {
-        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": obj_name(run_id), "labels": labels},
+        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": obj_name(run_id), "labels": labels_of(run_id, size)},
         "spec": {
             # a safety net: the runner itself gives up after a few crashes in a row, and can then still report
             "backoffLimit": 10,
@@ -140,7 +166,7 @@ def job_manifest(run_id, size, cluster):
                 # `status` looks redundant, but clusters before 1.35 reject the Job without it
                 {"action": "Ignore", "onPodConditions": [{"type": "DisruptionTarget", "status": "True"}]}]},
             "template": {
-                "metadata": {"labels": dict(labels, **{ROLE: "shift"}),
+                "metadata": {"labels": labels_of(run_id, size, "shift"),
                              # an overnight run must not be moved to save a few cents
                              "annotations": {"cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
                                              "karpenter.sh/do-not-disrupt": "true"}},
@@ -158,8 +184,8 @@ def io_manifest(run_id, size, cluster):
     box.pop("envFrom")
     box["command"] = ["sleep", str(IO_TTL)]
     box["resources"] = {"requests": {"cpu": "50m", "memory": "128Mi"}, "limits": {"cpu": "1", "memory": "2Gi"}}
-    labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id, ROLE: "io"}
-    return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": obj_name(run_id) + "-io", "labels": labels}, "spec": pod}
+    return {"apiVersion": "v1", "kind": "Pod", "spec": pod,
+            "metadata": {"name": obj_name(run_id) + "-io", "labels": labels_of(run_id, size, "io")}}
 
 
 def pod_wait_reason(pod):
@@ -396,7 +422,7 @@ class KubeMachine(Machine):
         return "%s:%s" % (DEFAULT_IMAGE_REPO, core.dockerfile_hash(dockerfile))
 
     def start(self, run_id, upload, env, image, opts, say):
-        size = dict(self.sandbox_size(opts), image=image)
+        size = dict(self.sandbox_size(opts), image=image, owner=current_user())
         objects = self.objects(run_id, size, env, opts)
         self.preflight(run_id, size, objects)
         try:
@@ -413,7 +439,7 @@ class KubeMachine(Machine):
     def objects(self, run_id, size, env, opts):
         """The Secret, PersistentVolumeClaim and Job of a shift."""
         name = obj_name(run_id)
-        labels = {"app.kubernetes.io/name": "nightshift", LABEL: run_id}
+        labels = labels_of(run_id, size)
         claim = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": self.volume_size(opts)}}}
         if self.storage_class:
             claim["storageClassName"] = self.storage_class
@@ -438,7 +464,7 @@ class KubeMachine(Machine):
         env = dict(self.env)
         if core.pays_for_claude(env):
             env[core.CLAUDE_TOKEN] = ""   # the Secret may hold one, and the runner would prefer it
-        size = dict(self.sandbox_size(opts), image=image, secret=secret, env=env)
+        size = dict(self.sandbox_size(opts), image=image, owner=current_user(), secret=secret, env=env)
         _, claim, job = self.objects(run_id, size, {}, opts)
         config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "labels": claim["metadata"]["labels"]},
                   "binaryData": {"upload.tar.gz": base64.b64encode(blob).decode()}}
@@ -478,7 +504,10 @@ class KubeMachine(Machine):
         groups = self.groups(run_id)
         full = run_id is not None  # a listing is served from snapshots; one shift gets its whole state
         with ThreadPoolExecutor(max_workers=8) as pool:
-            return dict(zip(groups, pool.map(lambda rid: self.shift_state(rid, groups[rid], full), groups)))
+            states = dict(zip(groups, pool.map(lambda rid: self.shift_state(rid, groups[rid], full), groups)))
+        for rid, st in states.items():
+            st["owner"] = (groups[rid]["size"] or {}).get("owner")
+        return states
 
     def shift_state(self, run_id, group, full):
         view = classify(group)
@@ -591,7 +620,8 @@ class KubeMachine(Machine):
         view = classify(group)
         if view["pod"] or view["waiting"] is not None:
             raise NightshiftError("Shift %s is still running. Stop it first:  nightshift stop %s" % (run_id, run_id))
-        size = dict(self.sandbox_size(opts, base=group["size"]), image=group["size"]["image"], secret=group["size"].get("secret"))
+        size = dict(self.sandbox_size(opts, base=group["size"]), image=group["size"]["image"],
+                    owner=group["size"].get("owner"), secret=group["size"].get("secret"))
         if group["size"].get("env"):   # what the user now sets goes into the Secret, and must not be hidden by the pod's own
             size["env"] = {k: v for k, v in group["size"]["env"].items() if k not in (opts.get("env") or {})}
         self.preflight(run_id, size)

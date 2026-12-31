@@ -399,6 +399,47 @@ class FakeClusterCase(unittest.TestCase):
         pod = self.objects()["Job/nightshift-" + rid]["spec"]["template"]["spec"]
         self.assertEqual((pod["serviceAccountName"], pod.get("priorityClassName")), ("before", None))
 
+    def git_email(self, email):
+        os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="user.email", GIT_CONFIG_VALUE_0=email)
+
+    def test_a_shift_keeps_the_name_of_the_person_who_started_it(self):
+        self.git_email("ada.lovelace+work@example.com")
+        rid = core.launch(self.m, "x", agent_cmd="true", checks=["false"], max_iterations=1, no_repo=True,
+                          extra_spec={"no_summary": True}, say=lambda m: None)["id"]
+        self.wait_for(rid, core.TERMINAL)
+        self.m.sh(rid, "sed -i.bak 's/^{/{\"owner\": \"mallory\",/' state.json")   # what the sandbox says about it does not count
+        self.assertIn("mallory", self.m.read_file(rid, "state.json"))
+        self.assertEqual(self.m.get_state(rid)["owner"], "ada.lovelace-work")
+        labels = lambda: {k: o["metadata"]["labels"].get("nightshift.owner") for k, o in self.objects().items()}
+        self.assertEqual({k.split("/")[0] for k in labels()}, {"Secret", "PersistentVolumeClaim", "Job", "Pod"})
+        self.assertIn("Pod/nightshift-%s-io" % rid, labels())
+        self.assertEqual(set(labels().values()), {"ada.lovelace-work"})
+        self.assertRegex(self.cli("ls"), r"OWNER(.|\n)* ada\.lovelace-work ")
+
+        self.git_email("bob@example.com")                                    # a teammate continues it
+        self.m.resume(rid)
+        self.assertEqual(set(labels().values()), {"ada.lovelace-work"})
+        self.assertEqual(json.loads(self.cli("ls", "--json"))[0]["owner"], "ada.lovelace-work")
+
+    def test_a_shift_of_an_older_version_has_no_owner(self):
+        size = dict(self.m.sandbox_size({}), image="img")
+        (self.kube_dir / "volumes" / "nightshift-old").mkdir(parents=True)
+        self.m.create([{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {
+            "name": "nightshift-old", "labels": {kube.LABEL: "old"}, "annotations": {kube.ANN_SIZE: json.dumps(size)}}}], "test")
+        self.assertIsNone(json.loads(self.cli("ls", "--json"))[0]["owner"])
+        self.assertRegex(self.cli("ls"), r"\nold +lost +big +- ")
+        self.m.resume("old")
+        self.assertNotIn("nightshift.owner", (self.kube_dir / "objects.json").read_text())
+
+    def test_the_owner_is_always_a_valid_label(self):
+        os.environ["LOGNAME"] = "login-name"
+        for email, owner in (("a@example.com", "a"), ("_.x y._@example.com", "x-y"), ("a" * 62 + "-b@example.com", "a" * 62),
+                             ("\u00fc@example.com", "login-name"), ("", "login-name")):
+            self.git_email(email)
+            text = core.launch(self.m, "x", agent_cmd="true", no_repo=True, manifest_secret="s", say=lambda m: None)
+            for obj in map(json.loads, text.split("---\n")[1:]):            # ConfigMap, PersistentVolumeClaim, Job
+                self.assertEqual(obj["metadata"]["labels"]["nightshift.owner"], owner)
+
     def slow_shift(self):
         # session 1 hangs; any later session finishes the job
         agent = """sh -c '[ "$NIGHTSHIFT_SESSION" = 1 ] && sleep 120; touch done.txt'"""

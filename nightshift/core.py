@@ -195,6 +195,7 @@ def finish_state(st, run_id, machine, alive, lost_reason=LOST, starting_ok=True)
     st["id"] = run_id
     st.setdefault("status", "starting")
     st["machine"] = machine
+    st["owner"] = None   # a machine that several people use may know it
     st["alive"] = alive
     stale = st["status"] not in TERMINAL and st["status"] != "lost" and not alive
     if stale and (st["status"] != "starting" or not starting_ok):

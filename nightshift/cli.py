@@ -284,12 +284,12 @@ def cmd_ls(args):
     if not runs:
         print('No shifts yet. Start one:  nightshift run "..." --done-when "..."')
         return
-    print(dim("%-30s %-14s %-12s %-6s %-5s %-16s %s" % ("ID", "STATUS", "MACHINE", "DONE", "SESS", "TIME", "GOAL")))
+    print(dim("%-30s %-14s %-12s %-14s %-6s %-5s %-16s %s" % ("ID", "STATUS", "MACHINE", "OWNER", "DONE", "SESS", "TIME", "GOAL")))
     for st in runs:
         t = "%s / %s" % (fmt_dur(st.get("spent_seconds")), fmt_dur(st.get("budget_seconds"))) if st.get("budget_seconds") else "-"
         goal = (st.get("goal") or "").strip().splitlines()[0][:50] if st.get("goal") else ""
-        print("%-30s %s %-12s %-6s %-5s %-16s %s" % (st["id"], status_text(st["status"], 14), st.get("machine", ""),
-                                                 progress(st), st.get("iteration", "-"), t, goal))
+        print("%-30s %s %-12s %-14s %-6s %-5s %-16s %s" % (st["id"], status_text(st["status"], 14), st.get("machine", ""),
+                                                       st.get("owner") or "-", progress(st), st.get("iteration", "-"), t, goal))
 
 
 def print_status(st):
