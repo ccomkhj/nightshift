@@ -21,7 +21,10 @@ metadata:
   namespace: nightshift
 rules:
   - apiGroups: [""]
-    resources: [persistentvolumeclaims, pods]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, delete]
+  - apiGroups: [""]
+    resources: [pods]
     verbs: [list, delete]
   - apiGroups: [batch]
     resources: [jobs]
@@ -98,7 +101,7 @@ spec:
                       raise SystemExit("KEEP_DAYS must not be negative")
 
                   def api(method, resource, name="", query="", body=None):
-                      """The answer of the API, or None if there is no such object. Any other error ends the cleanup."""
+                      """The answer of the API, or None if there is no such object or it has changed. Any other error ends the cleanup."""
                       group = "/apis/batch/v1" if resource == "jobs" else "/api/v1"
                       url = "%s%s/namespaces/%s/%s/%s" % (SERVER, group, NAMESPACE, resource, name)
                       req = urllib.request.Request(url.rstrip("/") + query, json.dumps(body).encode() if body else None, method=method,
@@ -107,7 +110,7 @@ spec:
                           with urllib.request.urlopen(req, timeout=60, context=TLS) as res:
                               return json.load(res)
                       except urllib.error.HTTPError as err:
-                          if err.code == 404:
+                          if err.code in (404, 409):
                               return None
                           raise
 
@@ -115,7 +118,7 @@ spec:
                       """When something last happened to a shift, or None while its Job is unfinished."""
                       # A pod may be newer than the end: `report`, `pull` and `resume` read the volume through one.
                       times = [o["metadata"]["creationTimestamp"] for o in [volume, *pods]]
-                      # `nightshift stop` may delete the Job. The next `nightshift ls` then notes the end on the volume.
+                      # `stop` and `resume` may delete the Job. They note the time on the volume first.
                       times += [f["time"] for f in volume["metadata"].get("managedFields", []) if f.get("time")]
                       if job:
                           ended = [c["lastTransitionTime"] for c in job.get("status", {}).get("conditions", [])
@@ -138,6 +141,12 @@ spec:
                       used = last_used(volume, job, pods)
                       if used is None or used > limit:
                           continue
+                      # Somebody may have resumed the shift since the list was made.
+                      version = volume["metadata"]["resourceVersion"]
+                      now = api("GET", "persistentvolumeclaims", name)
+                      if not now or now["metadata"]["resourceVersion"] != version:
+                          print("keeping shift %s: it is in use" % run_id)
+                          continue
                       print("deleting shift %s, last used %s" % (run_id, used))
                       api("DELETE", "jobs", name, body={"propagationPolicy": "Background"})
                       for pod in pods:
@@ -145,6 +154,8 @@ spec:
                       api("DELETE", "secrets", name)
                       api("DELETE", "configmaps", name)
                       # Last: the volume is what the next cleanup finds the shift by if this one is interrupted.
-                      api("DELETE", "persistentvolumeclaims", name)
-                      count += 1
+                      if api("DELETE", "persistentvolumeclaims", name, body={"preconditions": {"resourceVersion": version}}):
+                          count += 1
+                      else:
+                          print("kept the volume of shift %s: it has changed" % run_id)
                   print("deleted %d shift(s) that ended more than %d days ago" % (count, KEEP_DAYS))

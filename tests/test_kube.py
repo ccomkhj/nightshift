@@ -240,6 +240,7 @@ class FakeClusterCase(FakeCluster):
                        stderr=subprocess.DEVNULL)
 
         self.cli("resume", rid, "-b", "1m", "--memory", "16g", "--cpu", "8")
+        self.assert_noted_before_the_job_went(rid)
         self.wait_for(rid, ("running", "finishing", "succeeded"))
         objs = self.objects()
         self.assertNotIn("Pod/nightshift-%s-io" % rid, objs)                # the volume was handed back to the shift
@@ -281,6 +282,28 @@ class FakeClusterCase(FakeCluster):
         self.assertIn("Report written", self.cli("logs", "-f", rid))           # follows to the end of the shift, then returns
         self.assertEqual(self.wait_for(rid, core.TERMINAL)["status"], "succeeded")
         self.assertNotIn("renewed-4711", (self.kube_dir / "calls.log").read_text())   # no credentials in process arguments
+
+    def assert_noted_before_the_job_went(self, rid):
+        """The cleanup of a shared cluster takes a shift without a Job for as old as the last change of its volume."""
+        calls = [json.loads(line) for line in (self.kube_dir / "calls.log").read_text().splitlines()]
+        gone = [i for i, c in enumerate(calls) if c[0] == "delete" and "nightshift-" + rid in " ".join(c[1:3])]
+        noted = [i for i, c in enumerate(calls) if c[0] == "annotate" and "nightshift-" + rid in c and kube.ANN_USED in " ".join(c)]
+        self.assertEqual(noted, [gone[-1] - 1])
+
+    def test_a_shift_that_cannot_be_read_does_not_hide_the_others(self):
+        def volume(rid, **notes):
+            return {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {
+                "name": "nightshift-" + rid, "labels": {kube.LABEL: rid},
+                "annotations": dict({kube.ANN_SIZE: json.dumps({"image": "img", "cpu": "1", "memory": "1Gi", "owner": "kim"})}, **notes)}}
+        self.m.create([volume("read-1", **{kube.ANN_STATE: json.dumps({"status": "succeeded"})}), volume("unread-1")], "test")
+        (self.kube_dir / "refuse-pods").write_text("exceeded quota: nightshift")
+        states = {st["id"]: st for st in json.loads(self.cli("ls", "--json"))}
+        self.assertEqual({rid: st["status"] for rid, st in states.items()}, {"read-1": "succeeded", "unread-1": "unreachable"})
+        self.assertIn("exceeded quota", states["unread-1"]["reason"])
+        self.assertEqual(states["unread-1"]["owner"], "kim")
+        self.assertIn("exceeded quota", self.cli("status", "unread-1", ok=False))   # asked for by name, it is an error
+        (self.kube_dir / "refuse-pods").unlink()                                      # nothing was noted: the next listing tries again
+        self.assertNotIn("unreachable", self.cli("ls"))
 
     def slow_shift(self):
         # session 1 hangs; any later session finishes the job
@@ -385,6 +408,7 @@ class FakeClusterCase(FakeCluster):
             self.assertNotIn("Pod/nightshift-pending-2-io", self.objects())
             self.m.stop("pending-2")                               # stopping a shift that never started removes its Job
             self.assertNotIn("Job/nightshift-pending-2", self.objects())
+            self.assert_noted_before_the_job_went("pending-2")
         finally:
             self.m.wait_running = wait
 

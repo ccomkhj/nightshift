@@ -126,3 +126,10 @@ manifest and win over the Secret.
 `nightshift ls`, `report`, `pull` and the rest find the shift as usual. The repository may have up to 1 MB
 compressed, the limit of a ConfigMap; for larger ones use `nightshift run` without `--manifest`. If a
 namespace is shared, give everyone a Secret of their own with `--secret NAME`.
+
+If the cluster refuses the volume, `kubectl` reports that but still creates the rest. `nightshift` cannot see such a
+shift, and its pod waits forever and uses up the quota. Delete what is left, with the ID from the names in the output:
+
+```bash
+kubectl --context my-cluster -n nightshift delete job,configmap -l nightshift.run=ID
+```

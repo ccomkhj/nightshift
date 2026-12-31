@@ -34,6 +34,7 @@ class FakeAPI(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = re.fullmatch(r"/(?:api/v1|apis/batch/v1)/namespaces/team/([a-z]+)(?:/([^/]+))?", url.path)
         self.server.calls.append((self.command, *path.groups()))
+        self.server.meanwhile(self.command, *path.groups())
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         resource, name = path.groups()
         if self.server.broken == (self.command, resource):
@@ -49,8 +50,12 @@ class FakeAPI(BaseHTTPRequestHandler):
         else:
             code, res = 200, self.server.objects[resource, name]
             if self.command == "DELETE":
-                del self.server.objects[resource, name]
-                self.server.policies[resource] = json.loads(body or b"{}").get("propagationPolicy")
+                options = json.loads(body or b"{}")
+                if options.get("preconditions", {}).get("resourceVersion", res["metadata"]["resourceVersion"]) != res["metadata"]["resourceVersion"]:
+                    code, res = 409, {}
+                else:
+                    del self.server.objects[resource, name]
+                    self.server.policies[resource] = options.get("propagationPolicy")
         self.send_response(code)
         self.end_headers()
         self.wfile.write(json.dumps(res).encode())
@@ -65,6 +70,7 @@ class CleanupCase(unittest.TestCase):
     def setUp(self):
         self.api = ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
         self.api.objects, self.api.ids, self.api.calls, self.api.policies, self.api.broken = {}, set(), [], {}, None
+        self.api.meanwhile = lambda *call: None   # what others do in the cluster just before a call is answered
         threading.Thread(target=self.api.serve_forever, daemon=True).start()
         self.addCleanup(self.api.server_close)
         self.addCleanup(self.api.shutdown)
@@ -73,7 +79,7 @@ class CleanupCase(unittest.TestCase):
         name = "nightshift-" + run_id + suffix
         self.api.ids.add(run_id)
         self.api.objects[resource, name] = dict(
-            {"metadata": {"name": name, "labels": {kube.LABEL: run_id}, "creationTimestamp": ago(created)}}, **more)
+            {"metadata": {"name": name, "labels": {kube.LABEL: run_id}, "creationTimestamp": ago(created), "resourceVersion": "1"}}, **more)
 
     def shift(self, run_id, created, ended=None, condition="Complete"):
         """A shift as nightshift leaves it. `created` and `ended` are days ago; without `ended` it still runs."""
@@ -141,6 +147,22 @@ class CleanupCase(unittest.TestCase):
         self.assertEqual(len(self.api.objects), 1)
         self.api.broken = None
         self.assertEqual((self.clean()[0], self.left()), (0, set()))
+
+    def test_a_shift_that_is_resumed_during_the_cleanup_keeps_its_volume(self):
+        volume = ("persistentvolumeclaims", "nightshift-old-1")
+        for moment, left in ((("GET", "jobs", "nightshift-old-1"), 5), (("DELETE",) + volume, 1)):
+            with self.subTest(moment):
+                self.shift("old-1", created=30, ended=29)
+                self.shift("old-2", created=30, ended=29)
+
+                def resume(*call):
+                    if call == moment:
+                        self.api.objects[volume]["metadata"]["resourceVersion"] = "2"
+                self.api.meanwhile = resume
+                code, out = self.clean()
+                self.assertEqual((code, self.left(), len(self.api.objects)), (0, {"old-1"}, left), out)
+                self.assertIn(volume, self.api.objects)
+                self.assertIn("deleted 1 shift(s)", out)
 
     def test_an_error_of_the_api_is_an_error_of_the_cleanup(self):
         self.shift("old-1", created=30, ended=29)
