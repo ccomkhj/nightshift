@@ -18,7 +18,7 @@ from nightshift import core, goal, server
 from nightshift.cli import build_parser, main
 
 REPO = Path(__file__).resolve().parent.parent
-DOCS = [REPO / "README.md", *sorted((REPO / "docs").glob("*.md"))]
+DOCS = [REPO / "README.md", *sorted((REPO / "docs").glob("**/*.md"))]
 
 
 class CoreCase(unittest.TestCase):
@@ -336,7 +336,7 @@ class CoreCase(unittest.TestCase):
         def anchors(path):
             prose = re.sub(r"```.*?```", "", path.read_text(), flags=re.S)
             return {re.sub(r"[^\w\- ]", "", h.lower()).strip().replace(" ", "-") for h in re.findall(r"^#+ (.+)$", prose, re.M)}
-        for path in [*DOCS, REPO / "docs" / "eks" / "README.md"]:
+        for path in DOCS:
             for link in re.findall(r"\]\(([^)\s]+)\)", path.read_text()):
                 if re.match(r"[a-z]+:", link):
                     continue

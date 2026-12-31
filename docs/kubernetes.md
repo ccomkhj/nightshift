@@ -73,9 +73,12 @@ The sandbox image is pulled from `ghcr.io/ccomkhj/nightshift-sandbox`. A cluster
 
 ## For a team
 
-An admin applies [`kubernetes-namespace.yaml`](kubernetes-namespace.yaml) once: a
-namespace, a Role with the least nightshift needs, and a NetworkPolicy that keeps sandboxes away from the
-cluster and your private network (if your network plugin enforces such policies). Members of the namespace
+On EKS, follow [Set up a shared EKS cluster](eks/README.md). Elsewhere, an admin applies
+[`kubernetes-namespace.yaml`](kubernetes-namespace.yaml) once: a namespace, a Role with the least nightshift needs,
+limits for one shift and for all together, and a NetworkPolicy that keeps sandboxes away from the
+cluster and your private network (if your network plugin enforces such policies).
+[`kubernetes-cleanup.yaml`](kubernetes-cleanup.yaml) is optional. It deletes shifts 14 days after they ended, also
+those that nobody pulled. Members of the namespace
 see the same shifts and [can read each other's credentials](security.md#in-a-shared-namespace).
 
 Then write the cluster down once, in a file that everyone can get:
