@@ -8,6 +8,7 @@ nightshift machine check [NAME]      check SSH, Docker, CPUs, memory, disk, GPU
 nightshift machine setup NAME        install Docker on the machine
 nightshift machine ls | rm | default
 nightshift cluster add NAME          register a Kubernetes namespace (--context, -n, --cpu, --memory, ...)
+nightshift cluster join FILE         register the cluster that your team describes in a file
 
 nightshift login                     use your Claude subscription (once)
 nightshift run WHAT [--json]         start a shift (see options below)
@@ -86,6 +87,7 @@ nightshift status "$id" --json
 
 Codex uses `OPENAI_API_KEY` and Gemini `GEMINI_API_KEY` from your shell. `~/.nightshift/env` holds
 `KEY=VALUE` lines that go into every sandbox. Anything else the agent needs goes through `--env`.
+A cluster can bring variables too, and [pay for Claude](kubernetes.md#for-a-team) instead of you.
 
 The guide shows how to give a shift [access to AWS](how-to-use.md#give-the-shift-access-to-aws) (on EKS with an
 IAM role, without keys) and [MCP servers](how-to-use.md#give-the-shift-mcp-servers).

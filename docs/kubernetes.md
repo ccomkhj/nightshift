@@ -51,14 +51,14 @@ A shift submitted with `kubectl` has a ConfigMap with the upload instead, and sh
   `nightshift resume -e CLAUDE_CODE_OAUTH_TOKEN`.
 - **No cluster access from the sandbox.** The pod gets no service account token.
 - **Your kubectl.** nightshift calls the `kubectl` you already use, so SSO and exec plugins work. The
-  context is pinned at `cluster add`; nightshift never follows `kubectl config current-context`.
+  context is pinned when you register the cluster; nightshift never follows `kubectl config current-context`.
 
 ## What the cluster needs
 
 Kubernetes 1.31 or newer, a default StorageClass (or `--storage-class`), and
 permission for you to manage Jobs, PersistentVolumeClaims, Secrets and Pods in the namespace.
-`nightshift machine check` verifies the permissions. For node pools, use `--node-selector pool=agents` and
-`--toleration dedicated=agents:NoSchedule` at `cluster add`. Anything else in the pod spec
+`nightshift machine check` verifies all three (the StorageClass only if you may list them). For node pools, use
+`--node-selector pool=agents` and `--toleration dedicated=agents:NoSchedule` at `cluster add`. Anything else in the pod spec
 (a `runtimeClassName` such as gVisor, `imagePullSecrets`, a priority class) goes through
 `--pod-patch FILE.json`. Lists of objects such as volumes are added to what nightshift sets. This mounts a
 dataset that is already in the cluster:
@@ -75,9 +75,36 @@ The sandbox image is pulled from `ghcr.io/ccomkhj/nightshift-sandbox`. A cluster
 
 An admin applies [`kubernetes-namespace.yaml`](kubernetes-namespace.yaml) once: a
 namespace, a Role with the least nightshift needs, and a NetworkPolicy that keeps sandboxes away from the
-cluster and your private network (if your network plugin enforces such policies). Then everyone runs
-`nightshift cluster add big --context my-cluster` and sees the same shifts. Members of the namespace
-can read each other's shifts and Secrets: give teams that must not a namespace of their own.
+cluster and your private network (if your network plugin enforces such policies). Members of the namespace
+see the same shifts and [can read each other's credentials](security.md#in-a-shared-namespace).
+
+Then write the cluster down once, in a file that everyone can get:
+
+```json
+{"name": "team", "context": "my-cluster", "namespace": "nightshift", "storage_class": "gp3",
+ "node_selector": {"dedicated": "nightshift"},
+ "tolerations": [{"key": "dedicated", "operator": "Equal", "value": "nightshift", "effect": "NoSchedule"}],
+ "size": {"cpu": "4", "memory": "16Gi", "storage": "50Gi"},
+ "env": {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "eu-central-1"},
+ "pod_patch": {"serviceAccountName": "nightshift-bedrock"}}
+```
+
+```bash
+nightshift cluster join team.json      # again after the file changes
+nightshift run "Fix the failing tests" --done-when "make test"
+```
+
+- **Only `name` and `context` are required.** `context` must be what the cluster is called in everyone's
+  kubeconfig. Apart from `env` and `pod_patch`, the keys are the options of `cluster add` with `_` for `-`.
+- **`env`** goes into every shift. What a user sets in `~/.nightshift/env` or with `--env` wins.
+- **`pod_patch`** goes into every new shift. `--pod-patch` is merged over it.
+- **The cluster can pay for Claude.** Here a service account with an IAM role pays through Amazon Bedrock, so
+  nobody needs `nightshift login`. Your own login then stays on your computer, unless you ask for it by name:
+  `-e CLAUDE_CODE_OAUTH_TOKEN`.
+- **No secrets in the file.** Everyone who gets it can read it. `join` refuses Claude credentials.
+
+`nightshift ls` shows who started each shift: the name from your git email, or your login name. It is also the
+label `nightshift.owner` on everything the shift creates in the cluster.
 
 ## Submit with kubectl
 
@@ -91,6 +118,8 @@ kubectl --context my-cluster -n nightshift logs -f -l nightshift.role=shift
 ```
 
 The manifest contains your repository but no credentials, and describes one shift: make a new one for each run.
+If the cluster [pays for Claude](#for-a-team), no Secret is needed. The variables from its `env` stand in the
+manifest and win over the Secret.
 `nightshift ls`, `report`, `pull` and the rest find the shift as usual. The repository may have up to 1 MB
 compressed, the limit of a ConfigMap; for larger ones use `nightshift run` without `--manifest`. If a
 namespace is shared, give everyone a Secret of their own with `--secret NAME`.
