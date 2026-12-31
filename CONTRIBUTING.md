@@ -7,14 +7,14 @@ Thanks for helping. The project aims to stay small, dependency-free and easy to 
 ```bash
 python -m unittest discover -s tests                 # fast tests, no Docker or cluster needed
 NIGHTSHIFT_E2E=1 python -m unittest tests.test_e2e   # a complete shift in Docker
-NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=docker-desktop python -m unittest tests.test_e2e tests.test_admin   # ... on that cluster
+NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=docker-desktop python -m unittest tests.test_e2e   # ... on that cluster
 python -m nightshift demo && python -m nightshift ui # try your change by hand
 ```
 
 The cluster tests work with any local cluster (Docker Desktop, kind, minikube). They use namespaces of their
 own (`nightshift-e2e-...`) and delete them. Run them after every change to `kube.py` or `docs/kubernetes-*.yaml`: the
 fast tests check nightshift's logic, but only a cluster checks the manifests. CI runs them on several
-Kubernetes versions, because clusters differ in what they accept. It does not run `tests.test_admin` on a cluster yet.
+Kubernetes versions, because clusters differ in what they accept.
 
 Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your real configuration.
 

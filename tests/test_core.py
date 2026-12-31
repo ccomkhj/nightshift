@@ -404,6 +404,12 @@ class CoreCase(unittest.TestCase):
                 self.assertTrue(all(it[k] is None or type(it[k]) in (int, float) for k in ("n", "files", "insertions", "deletions", "cost_usd")))
         self.assertNotRegex(out.getvalue(), "\x1b[^\\[]|\x1b\\[2J|\x07|\u202e")
 
+    def test_what_needs_a_sandbox_or_a_cluster_is_in_the_file_that_ci_runs(self):
+        for path in (REPO / "tests").glob("test_*.py"):
+            if path.name not in ("test_e2e.py", "test_core.py"):
+                self.assertNotIn("NIGHTSHIFT_E2E", path.read_text(),
+                                 "CI starts only tests.test_e2e with Docker or a cluster: move these tests from %s there" % path.name)
+
     def test_cli_parses_a_full_run(self):
         args = build_parser().parse_args(["run", "Make", "it", "work", "-d", "make test", "-d", "make lint", "-c", "docs updated",
                                           "-b", "6h", "--protect", "tests/", "--on", "box", "--gpus", "all"])
