@@ -3,12 +3,14 @@ small scripted agents, so they cover the same code that runs overnight."""
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import textwrap
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -277,6 +279,28 @@ class LoopCase(unittest.TestCase):
         st = self.shift("", agent=agent, checks=[{"name": "c", "cmd": "false"}], retry_backoff=600)
         self.assertEqual((st["status"], st["iteration"]), ("failed", 1))
         self.assertIn("nightshift login", st["reason"])
+
+    def test_who_pays_for_claude_is_who_was_named_last_and_most_exactly(self):
+        """Every mix of what the machine sets, what the user saved, a flag of `run` and a flag of `resume`."""
+        token, key, bearer = "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"
+        clouds = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]
+        prefers = clouds + [bearer, key, token]     # Claude Code: code.claude.com/docs/en/authentication
+        saved_sets = [(), (token,), (key,), (bearer,), (token, key), (token, bearer)]
+        for machine, saved, run, resume in itertools.product([None] + clouds, saved_sets, [None] + prefers, [None] + prefers):
+            wanted = resume or run or machine or (token if token in saved else saved[0] if saved else None)
+            if not (run or machine or saved):
+                continue        # `run` refuses to start
+            with self.subTest(machine=machine, saved=saved, run=run, resume=resume), \
+                    unittest.mock.patch.dict(os.environ, NIGHTSHIFT_HOME=str(self.home)):
+                (self.home / "env").write_text("".join("%s=saved\n" % k for k in saved))
+                for k in prefers:
+                    os.environ.pop(k, None)
+                env = core.collect_env("claude", ["%s=flag" % run] if run else [], {}, {machine: "1"} if machine else {})
+                env.update(core.read_env_flags(["%s=flag" % resume] if resume else [], {}))
+                self.assertIn("your Claude subscription" if wanted == token else wanted, core.claude_login(env))
+                os.environ.update(env)
+                seen = runner.Runner.child_env(types.SimpleNamespace(notes="notes.md"))
+                self.assertEqual(next(k for k in prefers if k in seen), wanted)
 
     def test_the_subscription_wins_over_an_api_key(self):
         agent = self.claude("pathlib.Path('env').write_text(json.dumps([k for k in os.environ if k.startswith(('ANTHROPIC', 'CLAUDE'))]))")

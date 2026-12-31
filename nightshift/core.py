@@ -26,17 +26,18 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from .sandbox import runner   # what both sides of the sandbox must agree on is defined there: it is copied alone
+
 PKG = Path(__file__).resolve().parent
-TERMINAL = ("succeeded", "out_of_budget", "stalled", "blocked", "stopped", "failed")
+TERMINAL = runner.TERMINAL
 LOST = "the sandbox is not running (try `nightshift resume`)"
 
-CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # the user's Claude subscription, see login.py
+CLAUDE_TOKEN = runner.CLAUDE_TOKEN  # see login.py
 # Other ways to pay for Claude Code. They are never picked up from the shell, only from an explicit --env:
 # Claude Code prefers them to the subscription, so an exported API key would silently be billed per use.
-CLAUDE_CLOUDS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
-CLAUDE_BILLED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") + CLAUDE_CLOUDS
+CLAUDE_BILLED = runner.CLAUDE_BILLED
 # a person's or an account's own secret, unlike the switches to a cloud provider above
-CLAUDE_SECRETS = (CLAUDE_TOKEN, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+CLAUDE_SECRETS = tuple(k for k in (CLAUDE_TOKEN,) + CLAUDE_BILLED if k not in runner.CLOUD_LOGINS)
 
 # credentials forwarded into the sandbox automatically when present locally
 AGENT_ENV = {
@@ -756,10 +757,9 @@ def read_env_flags(flags, saved):
         if value is None:
             raise NightshiftError("--env %s: that variable is not set in your shell" % name)
         env[name] = value
-    if pays_for_claude(env):
-        env.setdefault(CLAUDE_TOKEN, "")  # asked for by name, so it replaces the subscription
-        if not any(env.get(k) for k in CLAUDE_CLOUDS):
-            env.update(dict.fromkeys(CLAUDE_CLOUDS, ""))  # ... and a cloud account, which Claude Code would prefer to a key
+    if runner.claude_payer(env):  # asked for by name, so it replaces every other way to pay
+        for key in (CLAUDE_TOKEN,) + CLAUDE_BILLED:
+            env.setdefault(key, "")
     check_env(env)
     return env
 
@@ -805,9 +805,8 @@ def collect_env(agent_kind, extra, cfg, machine_env=None):
 
 def claude_login(env):
     """What pays for a Claude Code shift with this environment, in words."""
-    if env.get(CLAUDE_TOKEN):
-        return "your Claude subscription"
-    return "%s (billed per use, not your subscription)" % next(k for k in CLAUDE_BILLED if env.get(k))
+    payer = runner.claude_payer(env)
+    return "your Claude subscription" if payer == CLAUDE_TOKEN else "%s (billed per use, not your subscription)" % payer
 
 
 def dockerfile_hash(text):
