@@ -35,7 +35,7 @@ from .core import Machine, NightshiftError
 
 LABEL = "nightshift.run"           # value: the shift id
 ROLE = "nightshift.role"           # "shift" (the Job's pods) or "io"
-ANN_SIZE = "nightshift.dev/sandbox"  # on the PVC: {"image", "cpu", "memory", "gpus", "pod_patch", "secret"}
+ANN_SIZE = "nightshift.dev/sandbox"  # on the PVC: {"image", "cpu", "memory", "gpus", "pod_patch", "secret", "env"}
 ANN_STATE = "nightshift.dev/state"   # on the PVC: compact state of a shift whose pod is gone
 DEFAULT_SIZE = {"cpu": "2", "memory": "8Gi", "storage": "20Gi"}
 DEFAULT_IMAGE_REPO = "ghcr.io/ccomkhj/nightshift-sandbox"
@@ -104,6 +104,8 @@ def pod_spec(run_id, size, cluster):
                          {"name": "run", "mountPath": "/workspace", "subPath": "workspace"},
                          {"name": "shm", "mountPath": "/dev/shm"}],
     }
+    if size.get("env"):   # "$$" is a "$" here: Kubernetes would replace "$(NAME)"
+        container["env"] = [{"name": k, "value": v.replace("$", "$$")} for k, v in sorted(size["env"].items())]
     pod = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,   # the sandbox cannot talk to the cluster
@@ -228,7 +230,7 @@ class KubeMachine(Machine):
     _io_guard = threading.Lock()
 
     def __init__(self, name, context=None, namespace="nightshift", image=None, storage_class=None,
-                 node_selector=None, tolerations=None, size=None, gpu_resource=None, **_):
+                 node_selector=None, tolerations=None, size=None, gpu_resource=None, env=None, pod_patch=None, **_):
         Machine.__init__(self, name)
         if not context:
             raise NightshiftError("Cluster '%s' has no kube context. Register it again with `nightshift cluster add`." % name)
@@ -240,11 +242,14 @@ class KubeMachine(Machine):
         self.tolerations = list(tolerations or [])
         self.size = dict(size or {})          # this cluster's defaults for cpu, memory, storage
         self.gpu_resource = gpu_resource or GPU_RESOURCE
+        self.env = dict(env or {})
+        self.pod_patch = dict(pod_patch or {})   # merged into the pod of every new shift, before --pod-patch
 
     def to_dict(self):
         return {"kind": "k8s", "context": self.context, "namespace": self.namespace, "image": self.image,
                 "storage_class": self.storage_class, "node_selector": self.node_selector,
-                "tolerations": self.tolerations, "size": self.size, "gpu_resource": self.gpu_resource}
+                "tolerations": self.tolerations, "size": self.size, "gpu_resource": self.gpu_resource,
+                "env": self.env, "pod_patch": self.pod_patch}
 
     def describe(self):
         return "k8s  %s  namespace %s" % (self.context, self.namespace)
@@ -349,17 +354,20 @@ class KubeMachine(Machine):
         return res
 
     def sandbox_size(self, opts, base=None):
-        """Validated {"cpu", "memory", "gpus", "pod_patch"} from options, cluster defaults and built-in defaults."""
+        """Validated {"cpu", "memory", "gpus", "pod_patch"} from options, cluster defaults and built-in defaults.
+        `base` is the size a shift already has."""
         pick = lambda key: opts.get(key) or (base or {}).get(key) or self.size.get(key) or DEFAULT_SIZE.get(key)
         size = {"cpu": core.parse_cpu(pick("cpu")), "memory": core.fmt_size(core.parse_size(pick("memory"))),
                 "gpus": None, "pod_patch": opts.get("pod_patch") or (base or {}).get("pod_patch")}
+        if size["pod_patch"] is not None and not isinstance(size["pod_patch"], dict):
+            raise NightshiftError("--pod-patch must be a JSON object of pod spec fields.")
+        if base is None and self.pod_patch:
+            size["pod_patch"] = merge(copy.deepcopy(self.pod_patch), size["pod_patch"] or {})
         gpus = opts.get("gpus") or (base or {}).get("gpus")
         if gpus:
             if not str(gpus).isdigit() or int(gpus) < 1:
                 raise NightshiftError("On a cluster --gpus takes a number of GPUs, e.g. --gpus 1 (got '%s')." % gpus)
             size["gpus"] = int(gpus)
-        if size["pod_patch"] is not None and not isinstance(size["pod_patch"], dict):
-            raise NightshiftError("--pod-patch must be a JSON object of pod spec fields.")
         return size
 
     def prepare(self, opts, say):
@@ -415,7 +423,8 @@ class KubeMachine(Machine):
 
     def manifest(self, run_id, upload, secret, image, opts):
         """A shift for `kubectl create -f`. It is what start() creates, except that the upload travels in a
-        ConfigMap and the credentials are a Secret of the namespace that the user made beforehand."""
+        ConfigMap and the credentials are a Secret of the namespace that the user made beforehand. The cluster's
+        own variables stand in the pod, where they win over that Secret."""
         self.reject(opts, "docker_args")
         name = obj_name(run_id)
         with open(str(upload), "rb") as fh:
@@ -423,7 +432,10 @@ class KubeMachine(Machine):
         if len(blob) > MANIFEST_LIMIT:
             raise NightshiftError("The repository is too large for a manifest (%.1f MB compressed, at most %.1f). Start it with "
                                   "`nightshift run` instead." % (len(blob) / 1e6, MANIFEST_LIMIT / 1e6))
-        size = dict(self.sandbox_size(opts), image=image, secret=secret)
+        env = dict(self.env)
+        if core.pays_for_claude(env):
+            env[core.CLAUDE_TOKEN] = ""   # the Secret may hold one, and the runner would prefer it
+        size = dict(self.sandbox_size(opts), image=image, secret=secret, env=env)
         _, claim, job = self.objects(run_id, size, {}, opts)
         config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "labels": claim["metadata"]["labels"]},
                   "binaryData": {"upload.tar.gz": base64.b64encode(blob).decode()}}
@@ -577,6 +589,8 @@ class KubeMachine(Machine):
         if view["pod"] or view["waiting"] is not None:
             raise NightshiftError("Shift %s is still running. Stop it first:  nightshift stop %s" % (run_id, run_id))
         size = dict(self.sandbox_size(opts, base=group["size"]), image=group["size"]["image"], secret=group["size"].get("secret"))
+        if group["size"].get("env"):   # what the user now sets goes into the Secret, and must not be hidden by the pod's own
+            size["env"] = {k: v for k, v in group["size"]["env"].items() if k not in (opts.get("env") or {})}
         self.preflight(run_id, size)
         if opts.get("env"):  # through stdin: arguments are visible to every user of this computer
             self.must(["patch", "secret", (size["secret"] or {}).get("name", name), "--type=merge", "--patch-file=/dev/stdin"], "Updating the credentials",

@@ -197,8 +197,12 @@ def print_manifest(machine, text, secret):
     sys.__stdout__.write(text)
     sys.__stdout__.flush()
     kubectl = " ".join(machine.argv([]))
-    print("\n  Once, put your credentials into the namespace (after `nightshift login`):\n    " + bold(
-        "%s create secret generic %s --from-env-file=%s" % (kubectl, secret, core.home() / "env")))
+    if core.pays_for_claude(machine.env):
+        print("\n  This cluster pays for Claude Code. If the shift needs other variables, put them into the namespace once:\n    " + bold(
+            "%s create secret generic %s --from-literal=NAME=VALUE" % (kubectl, secret)))
+    else:
+        print("\n  Once, put your credentials into the namespace (after `nightshift login`):\n    " + bold(
+            "%s create secret generic %s --from-env-file=%s" % (kubectl, secret, core.home() / "env")))
     print("  Submit the manifest:\n    " + bold("%s create -f FILE" % kubectl) + dim("     (or pipe it:  ... | %s create -f -)" % kubectl))
     print("  Watch it:\n    " + bold("nightshift ls") + dim("   or   ") + bold("%s get jobs,pods" % kubectl) + "\n")
 

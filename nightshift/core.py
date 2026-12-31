@@ -35,6 +35,8 @@ CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"  # the user's Claude subscription, see 
 # Claude Code prefers them to the subscription, so an exported API key would silently be billed per use.
 CLAUDE_BILLED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
                  "CLAUDE_CODE_USE_FOUNDRY")
+# a person's or an account's own secret, unlike the switches to a cloud provider above
+CLAUDE_SECRETS = (CLAUDE_TOKEN, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 # credentials forwarded into the sandbox automatically when present locally
 AGENT_ENV = {
@@ -212,6 +214,7 @@ class Machine:
 
     def __init__(self, name):
         self.name = name
+        self.env = {}   # variables every sandbox of this machine gets, unless the user sets them otherwise
 
     # ---- implemented by a backend -------------------------------------------
 
@@ -708,7 +711,7 @@ def read_env_flags(flags, saved):
         if value is None:
             raise NightshiftError("--env %s: that variable is not set in your shell" % name)
         env[name] = value
-    if any(env.get(k) for k in CLAUDE_BILLED):
+    if pays_for_claude(env):
         env.setdefault(CLAUDE_TOKEN, "")  # asked for by name, so it replaces the subscription
     check_env(env)
     return env
@@ -720,14 +723,24 @@ def check_env(env):
             raise NightshiftError("Environment variable %s cannot be passed to the sandbox (bad name or multi-line value)" % k)
 
 
-def collect_env(agent_kind, extra, cfg):
-    """Environment for the sandbox: saved values, auto-forwarded agent credentials, --env flags."""
-    env = {}
+def pays_for_claude(env):
+    """Does this environment pay for Claude Code in another way than with the user's subscription?"""
+    return any(env.get(k) for k in CLAUDE_BILLED)
+
+
+def collect_env(agent_kind, extra, cfg, machine_env=None):
+    """Environment for the sandbox. Later wins: the machine's variables, saved values, auto-forwarded agent
+    credentials, --env flags. Where the machine pays for Claude, the user's own Claude credentials stay on
+    this computer unless a flag names them."""
+    env = dict(machine_env or {})
     saved = env_file_values()
-    env.update(saved)
+    own = dict(saved)
     for key in AGENT_ENV.get(agent_kind, []):
         if os.environ.get(key):
-            env[key] = os.environ[key]
+            own[key] = os.environ[key]
+    if pays_for_claude(env):
+        own = {k: v for k, v in own.items() if k not in CLAUDE_SECRETS}
+    env.update(own)
     env.update(read_env_flags(extra, saved))
     slack = cfg.get("slack") or {}
     for cfg_key, env_key in (("webhook", "NIGHTSHIFT_SLACK_WEBHOOK"), ("bot_token", "NIGHTSHIFT_SLACK_BOT_TOKEN"),
@@ -778,7 +791,7 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
         raise NightshiftError("--manifest needs a cluster: pass --on CLUSTER (see `nightshift cluster add`).")
     if manifest_secret and env:
         raise NightshiftError("A manifest contains no credentials or other variables: put them into the Secret %s." % manifest_secret)
-    sandbox_env = {} if manifest_secret else collect_env(kind, env, cfg)
+    sandbox_env = {} if manifest_secret else collect_env(kind, env, cfg, machine.env)
     run_id = make_run_id(goal)
     opts = {k: v for k, v in (("cpu", cpu), ("memory", memory), ("gpus", gpus), ("storage", storage),
                               ("docker_args", list(docker_args or [])), ("pod_patch", pod_patch)) if v}
@@ -825,7 +838,8 @@ def launch(machine, goal, checks=(), criteria=(), budget="8h", max_iterations=No
             if pack:
                 tar.add(str(tmp / "repo.bundle"), arcname="repo.bundle")
         if manifest_secret:
-            return machine.manifest(run_id, archive, {"name": manifest_secret, "optional": kind == "custom"}, tag, opts)
+            optional = kind == "custom" or (kind == "claude" and pays_for_claude(machine.env))
+            return machine.manifest(run_id, archive, {"name": manifest_secret, "optional": optional}, tag, opts)
         machine.start(run_id, archive, sandbox_env, tag, opts, say)
 
     record = {"id": run_id, "machine": machine.name, "goal": goal, "created_at": time.time(), "image": tag,

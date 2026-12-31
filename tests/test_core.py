@@ -67,6 +67,23 @@ class CoreCase(unittest.TestCase):
         self.assertEqual((env["ANTHROPIC_API_KEY"], env[core.CLAUDE_TOKEN]), ("sk-exported", ""))
         self.assertIn("billed per use", core.claude_login(env))
 
+    def test_the_variables_of_a_machine_give_way_to_the_users(self):
+        (core.home() / "env").write_text("SAVED=user\nBOTH=user\nCLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-saved\n")
+        os.environ["ANTHROPIC_MODEL"] = "from-the-shell"
+        cfg = core.load_config()
+        machine = {"MACHINE": "m", "SAVED": "m", "BOTH": "m", "ANTHROPIC_MODEL": "m"}
+        env = core.collect_env("claude", ["BOTH=flag"], cfg, machine)
+        self.assertEqual(env, {"MACHINE": "m", "SAVED": "user", "BOTH": "flag", "ANTHROPIC_MODEL": "from-the-shell",
+                               core.CLAUDE_TOKEN: "sk-ant-oat01-saved"})
+        pays = dict(machine, CLAUDE_CODE_USE_BEDROCK="1")
+        os.environ[core.CLAUDE_TOKEN] = "sk-ant-oat01-shell"
+        for agent in ("claude", "custom"):
+            self.assertNotIn(core.CLAUDE_TOKEN, core.collect_env(agent, [], cfg, pays))
+        self.assertIn("CLAUDE_CODE_USE_BEDROCK", core.claude_login(core.collect_env("claude", [], cfg, pays)))
+        env = core.collect_env("claude", [core.CLAUDE_TOKEN], cfg, pays)
+        self.assertEqual(env[core.CLAUDE_TOKEN], "sk-ant-oat01-shell")
+        self.assertIn("your Claude subscription", core.claude_login(env))
+
     def test_login_picks_the_token_out_of_the_terminal_and_saves_it(self):
         token = "sk-ant-oat01-" + "Ab3_-" * 19
         fake = Path(self.tmp.name) / "bin" / "claude"
