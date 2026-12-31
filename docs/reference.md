@@ -31,6 +31,7 @@ nightshift demo                      a complete shift on a toy project (--agent 
 
 `ID` can be a prefix and defaults to the most recent shift.
 
+To change what a name is registered with, repeat `machine add`, `cluster add` or `cluster join` with `--replace`.
 `machine add` takes the usual SSH options: `-i ~/.ssh/key.pem`, `-p 2222`. Host aliases from `~/.ssh/config` work too.
 
 ### Pull requests

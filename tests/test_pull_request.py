@@ -197,11 +197,35 @@ class PullRequestCase(unittest.TestCase):
         self.assertIn("rejected", err)
 
         # the advice works, and keeps the merge
-        self.assertIn("run `git push origin %s`" % BRANCH, err)
+        self.assertIn("merge them into that branch first. Try again with `nightshift pull x --pr`", err)
         self.git(self.mine, "checkout", "-q", BRANCH)
         self.git(self.mine, "merge", "-q", "-m", "merged", "origin/" + BRANCH)
-        self.git(self.mine, "push", "-q", "origin", BRANCH)
-        self.assertEqual(self.pushed(), "merged")
+        self.git(self.mine, "checkout", "-q", "main")
+        self.assertEqual((self.pull("--pr")[0], self.pushed()), (0, "merged"))
+
+    def tip(self):
+        return self.git(self.mine, "log", "-1", "--format=%s", BRANCH)
+
+    def test_pull_never_drops_a_commit_of_the_user(self):
+        self.work("session 1")
+        self.assertEqual((self.pull()[0], self.tip()), (0, "session 1"))
+        self.git(self.sandbox, "commit", "-q", "--allow-empty", "--amend", "-m", "session 1, rewritten")
+        self.assertEqual((self.pull()[0], self.tip()), (0, "session 1, rewritten"))   # only the agent's own work is replaced
+
+        self.git(self.mine, "checkout", "-q", BRANCH)
+        self.git(self.mine, "commit", "-q", "--allow-empty", "-m", "mine")
+        self.git(self.mine, "checkout", "-q", "main")
+        self.assertEqual((self.pull()[0], self.tip()), (0, "mine"))                   # the shift has nothing new
+        self.work("session 2")
+        for _ in range(2):
+            code, _, err = self.pull()
+            self.assertEqual((code, self.tip()), (1, "mine"))
+        advice, = [line.strip() for line in err.splitlines() if "git merge" in line]
+        subprocess.run(advice.replace("git merge", "git merge -q --no-edit"), shell=True, cwd=str(self.mine), check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        merged = self.git(self.mine, "rev-parse", BRANCH)
+        self.assertEqual(self.pull()[0], 0)
+        self.assertEqual(self.git(self.mine, "rev-parse", BRANCH), merged)
 
     def other_project(self):
         """The shift becomes one of a project that has nothing to do with this repository."""

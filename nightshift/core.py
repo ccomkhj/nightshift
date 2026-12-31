@@ -987,11 +987,29 @@ def pull(machine, run_id, repo_dir="."):
         current = git_out(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False)
         if current == branch:
             raise NightshiftError("Branch %s is checked out here; switch to another branch first." % branch)
-        git_out(repo, "fetch", "-q", "--no-tags", bundle, "+refs/heads/%s:refs/heads/%s" % (branch, branch))
+        fetched = "refs/nightshift-pull/" + run_id     # what the last pull brought. Git would take refs/nightshift/ for the branch
+        before = git_out(repo, "rev-parse", "-q", "--verify", fetched, check=False)
+        git_out(repo, "fetch", "-q", "--no-tags", bundle, "+refs/heads/%s:%s" % (branch, fetched))
     finally:
         os.unlink(bundle)
+    move_branch(repo, branch, fetched, before)
     count = git_out(repo, "rev-list", "--count", rng, check=False)
     return branch, int(count or 0)
+
+
+def move_branch(repo, branch, fetched, before):
+    """Bring a local branch to what was fetched, without losing a commit that the user made on it. `before` is what
+    the last pull fetched: a branch that is still there is not the user's work, even if the agent rewrote its own."""
+    ref = "refs/heads/" + branch
+    old, new = (git_out(repo, "rev-parse", "-q", "--verify", r, check=False) for r in (ref, fetched))
+    has = lambda tip, commit: git_out(repo, "merge-base", tip, commit, check=False) == commit
+    if old and has(old, new):
+        return      # nothing new, or the user has merged it already
+    if old and old != before and not has(new, old):
+        raise NightshiftError("Your local branch %s has commits that are not from the shift. Nothing was changed.\n"
+                              "Merge the shift's work into it and try again:\n\n    git checkout %s && git merge %s && git checkout -"
+                              % (branch, branch, fetched))
+    git_out(repo, "update-ref", ref, new)
 
 
 def knows_start(repo, start):
@@ -1031,8 +1049,7 @@ def open_pull_request(machine, run_id, st, repo_dir="."):
         # gh goes first: without a login nothing is pushed
         found = json.loads(must("gh pr list", ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url,isCrossRepository"]))
         found = [pr for pr in found if not pr["isCrossRepository"]]  # a fork may have a branch of the same name
-        retry, advice = advice, ("If origin has commits that you do not have, merge them into that branch and run `git push "
-                                 "origin %s`: another `nightshift pull` would undo your merge. Otherwise: %s" % (branch, advice))
+        retry, advice = advice, "If origin has commits that you do not have, merge them into that branch first. " + advice
         must("git push", ["git", "push", "--no-follow-tags", "origin", "%s:%s" % (ref, ref)])
         advice = "It is also on origin already, without a pull request. " + retry
         if found:

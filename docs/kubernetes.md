@@ -93,7 +93,7 @@ Then write the cluster down once, in a file that everyone can get:
 ```
 
 ```bash
-nightshift cluster join team.json      # again after the file changes
+nightshift cluster join team.json      # after the file changes: again, with --replace
 nightshift run "Fix the failing tests" --done-when "make test"
 ```
 
