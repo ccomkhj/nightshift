@@ -373,6 +373,15 @@ def cmd_pull(args):
         print("The shift has not committed any changes yet.")
         return
     ok("Fetched %d commit(s) into local branch %s" % (count, bold(branch)))
+    if args.pr:
+        url, created, st = core.open_pull_request(machine, rid, args.repo)
+        if not url:
+            print("The shift has not committed any changes yet.")
+            return
+        ok("%s %s" % ("Opened a draft pull request:" if created else "Pushed to the open pull request:", bold(url)))
+        if st["status"] != "succeeded":
+            print("  %s The shift has not succeeded: %s" % (yellow("!"), status_text(st["status"])))
+        return
     print("\n  Review   " + bold("git diff HEAD...%s" % branch))
     print("  Take it  " + bold("git merge %s" % branch) + "\n")
 
@@ -635,7 +644,9 @@ The code that is sent is the git repository you are in: committed files, and cha
     s.add_argument("--open", action="store_true", help="open it in the browser")
     s = with_id("pull", "fetch the shift's branch into your repository", cmd_pull)
     s.add_argument("--repo", default=".")
-    s.add_argument("--archive", metavar="FILE.tar.gz", help="download the whole workspace as an archive instead")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--pr", action="store_true", help="also push the branch to origin and open a draft pull request, with your git and gh login")
+    g.add_argument("--archive", metavar="FILE.tar.gz", help="download the whole workspace as an archive instead")
     with_id("stop", "stop a shift (work is kept)", cmd_stop)
     s = sub.add_parser("tell", help="send the agent a message for its next session")
     s.add_argument("message")

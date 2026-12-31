@@ -936,6 +936,64 @@ def pull(machine, run_id, repo_dir="."):
     return branch, int(count or 0)
 
 
+def open_pull_request(machine, run_id, repo_dir="."):
+    """Push the branch that `pull` fetched to origin and open a draft pull request for it, with the user's own git
+    and gh. A pull request that is already open gets the new commits instead.
+    Returns (url, created, state). The url is None if the shift has not committed anything."""
+    branch, repo = "nightshift/" + run_id, find_repo(repo_dir)
+    ref = "refs/heads/" + branch
+    st = machine.get_state(run_id)
+    if git_out(repo, "rev-parse", ref) == st.get("base_sha"):  # `pull` also counts the user's own uncommitted changes
+        return None, False, st
+
+    def must(what, argv, stdin=None):
+        rc, out, err = run_argv(argv, stdin=stdin, timeout=900, where="GitHub", cwd=str(repo))
+        if rc != 0:
+            raise NightshiftError("%s failed: %s" % (what, err.strip()[-800:]))
+        return out.strip()
+
+    try:
+        if "origin" not in git_out(repo, "remote").splitlines():
+            raise NightshiftError("this repository has no remote called origin to push to.")
+        # gh goes first: without a login nothing is pushed
+        found = json.loads(must("gh pr list", ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url"]))
+        must("git push", ["git", "push", "origin", "%s:%s" % (ref, ref)])
+        if found:
+            return found[0]["url"], False, st
+        title, body = pull_request_text(run_id, dict(st, goal=(registry_load(run_id) or {}).get("goal") or st.get("goal")))
+        return must("gh pr create", ["gh", "pr", "create", "--draft", "--head", branch, "--title=" + title, "--body-file", "-"],
+                    stdin=body.encode("utf-8", "replace")), True, st
+    except NightshiftError as exc:
+        raise NightshiftError("Could not bring the shift to GitHub: %s\nIts work is safe in your local branch %s. "
+                              "Try again with `nightshift pull %s --pr`." % (exc, branch, run_id))
+
+
+def pull_request_text(run_id, st):
+    """(title, body) of a pull request. The state comes from the sandbox, so its text must not notify anybody:
+    a zero-width space after every @, also after one written as an HTML entity."""
+    def text(value):
+        return re.sub(r"(?i)@|&(?:#0*64(?!\d)|#x0*40(?![\da-f])|commat);?", "@\u200b", str(value or "").strip()[:20000])
+
+    def line(value):
+        return " ".join("".join(c if c.isprintable() else " " for c in str(value or "")).split())
+
+    goal = str(st.get("goal") or "").strip()
+    title = line(re.sub(r"^#+\s+", "", goal.split("\n")[0])) or "nightshift " + run_id
+    title = text(title if len(title) <= 70 else title[:69].rstrip() + "…")
+    status = line(st["status"]).replace("_", " ")
+    outcome = "Succeeded" if status == "succeeded" else "The shift has not succeeded: " + status
+    done = ["- %s `` %s ``" % ("PASS" if c["passed"] else "FAIL", text(line(c["cmd"]))) for c in st.get("checks") or []]
+    done += ["- %s: %s" % ("not judged" if c["passed"] is None else "PASS" if c["passed"] else "FAIL", text(line(c["text"])))
+             for c in st.get("criteria") or []]
+    return title, "\n\n".join([
+        "An agent wrote this without supervision, with [nightshift](https://github.com/ccomkhj/nightshift).",
+        "**%s.** %s" % (text(outcome), text(line(st.get("reason")))),
+        "Shift `%s`. Full report: `nightshift report %s`" % (run_id, run_id),
+        "## Goal", text(goal),
+        "## Definition of done", "\n".join(done) or "Nothing was checked.",
+        "## Summary of the agent", text(st.get("summary")) or "The agent has not written one."]) + "\n"
+
+
 def fetch_report(machine, run_id):
     """Download report.html; returns the local path or None if not written yet."""
     text = machine.read_file(run_id, "report.html")
