@@ -189,11 +189,57 @@ def run_argv(argv, stdin=None, timeout=180, text=True, where="the machine", cwd=
     return proc.returncode, (out.decode("utf-8", "replace") if text else out), err
 
 
-def finish_state(st, run_id, machine, alive, lost_reason=LOST, starting_ok=True):
-    """Fill in what only the machine knows, and mark a shift whose sandbox died as lost.
+# The fields of state.json that code outside the sandbox may use, with their types. The agent can write anything into
+# that file, so a field that is not listed here does not get out of the sandbox, and one of the wrong type is None.
+CHECK = {"name": str, "cmd": str, "passed": bool, "exit_code": float, "duration": float, "tail": str}
+CRITERION = {"text": str, "passed": bool, "evidence": str}
+STATE = {
+    "goal": str, "status": str, "phase": str, "reason": str, "final_status": str, "branch": str, "summary": str,
+    "agent": {"kind": str, "model": str, "cmd": str},
+    "started_at": str, "updated_at": str, "finished_at": str, "base_sha": str, "head_sha": str,
+    "budget_seconds": float, "spent_seconds": float, "cost_usd": float, "max_cost_usd": float,
+    "iteration": float, "max_iterations": float,
+    "diff": {"files": float, "insertions": float, "deletions": float},
+    "checks": [CHECK], "baseline": [CHECK], "criteria": [CRITERION], "events": [{"at": str, "text": str}],
+    "iterations": [{
+        "n": float, "started_at": str, "status": str, "duration": float, "headline": str, "summary": str, "commit": str,
+        "files": float, "insertions": float, "deletions": float, "cost_usd": float, "agent_exit": float,
+        "timed_out": bool, "oom": bool, "reverted": [str], "checks": [CHECK], "review": [CRITERION]}],
+}
+# what a terminal obeys or what turns text around, except line breaks and tabs
+CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def typed(value, shape):
+    """What `shape` allows of a value from the sandbox, else None. An entry of a list always has all its fields."""
+    if isinstance(shape, dict):
+        return {k: typed(value[k], sh) for k, sh in shape.items() if k in value} if isinstance(value, dict) else None
+    if isinstance(shape, list):
+        items = [typed(v, shape[0]) for v in value] if isinstance(value, list) else []
+        if isinstance(shape[0], dict):
+            blank = {k: "" if sh is str else [] if isinstance(sh, list) else None for k, sh in shape[0].items()}
+            return [{k: blank[k] if item.get(k) is None else item[k] for k in blank} for item in items if item is not None]
+        return [item for item in items if item is not None]
+    if shape is str:
+        return CONTROL.sub("", value) if isinstance(value, str) else None
+    if shape is float:   # or int; NaN and what is too large to calculate with are neither
+        return value if type(value) in (int, float) and abs(value) < 1e15 else None
+    return value if isinstance(value, shape) else None
+
+
+def finish_state(raw, run_id, machine, alive, lost_reason=LOST, starting_ok=True):
+    """The state of a shift, from the text of its state.json or from a dict. Every state goes through here: it keeps
+    what STATE allows, fills in what only the machine knows, and marks a shift whose sandbox died as lost.
     `starting_ok` says that a shift without a sandbox may simply not have started yet."""
+    if not isinstance(raw, dict):
+        try:
+            raw = json.loads(raw or "{}")
+        except (ValueError, RecursionError):
+            raw = {}
+    st = typed(raw, STATE) or {}
+    st["iterations"] = [it for it in st.get("iterations") or [] if it["n"] is not None]
     st["id"] = run_id
-    st.setdefault("status", "starting")
+    st["status"] = st.get("status") or "starting"
     st["machine"] = machine
     st["owner"] = None   # a machine that several people use may know it
     st["alive"] = alive
@@ -550,16 +596,13 @@ class DockerMachine(Machine):
         head, _, archive = out.partition(b"@@states\n")
         words = [line.split(" ", 1) for line in head.decode().splitlines()]
         alive = {rid for word, rid in words if word == "alive"}
-        states = {rid: {} for word, rid in words if word == "run"}
+        states = {rid: "" for word, rid in words if word == "run"}
         if archive:
             with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
                 for member in tar:
                     if member.isreg():
-                        try:
-                            states[member.name.split("/")[0]] = json.loads(tar.extractfile(member).read())
-                        except ValueError:
-                            pass
-        return {rid: finish_state(st, rid, self.name, rid in alive) for rid, st in states.items()}
+                        states[member.name.split("/")[0]] = tar.extractfile(member).read()
+        return {rid: finish_state(raw, rid, self.name, rid in alive) for rid, raw in states.items()}
 
     def sh_argv(self, run_id, script, tty=False):
         return self.argv(IO_SCRIPT.format(id=run_id, mounts=MOUNTS, script=shlex.quote(script)), tty)

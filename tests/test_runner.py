@@ -13,6 +13,8 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from nightshift import core
+
 REPO = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("ns_runner", str(REPO / "nightshift" / "sandbox" / "runner.py"))
 runner = importlib.util.module_from_spec(spec)
@@ -111,6 +113,23 @@ class LoopCase(unittest.TestCase):
         self.assertEqual(st["iteration"], 2)
         self.assertFalse(st["iterations"][0]["review"][0]["passed"])
         self.assertTrue(st["criteria"][0]["passed"])
+
+    def test_everything_the_runner_tells_leaves_the_sandbox(self):
+        """core.STATE lists the fields. A new one that is missing there would silently be dropped."""
+        cmd = self.agent("""
+            if mode == 'judge':
+                pathlib.Path(os.environ['NIGHTSHIFT_VERDICT_FILE']).write_text('{"criteria":[{"index":1,"passed":true,"evidence":"ok"}]}')
+            else:
+                pathlib.Path('done').write_text('1')
+        """)
+        raw = self.shift(cmd, checks=[{"name": "c", "cmd": "test -f done"}], criteria=["nice"], max_iterations=1)
+        self.assertTrue(raw["iterations"] and raw["checks"] and raw["events"] and raw["criteria"])
+        own = {"_prior_spent", "inbox_seen", "baseline_done", "agent_failures", "idle_iterations", "crashes", "left_cleanly"}   # of the runner itself
+        st = core.finish_state(json.dumps(raw), "t1", raw["machine"], True)
+        self.assertEqual(set(raw) - set(st), own & set(raw))
+        for field in ("goal", "status", "checks", "criteria", "events", "diff", "spent_seconds", "started_at"):
+            self.assertEqual(st[field], raw[field])
+        self.assertLessEqual(set(raw["iterations"][0]), set(st["iterations"][0]))
 
     def test_goal_only_gets_a_reviewed_criterion(self):
         cmd = self.agent("""
