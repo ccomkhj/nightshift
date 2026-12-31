@@ -1,0 +1,50 @@
+# Nodes that only shifts use. Karpenter starts one when a shift needs it and removes it afterwards.
+# Edit nodeClassRef and the limits. Needs Karpenter 1.0 or newer.
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: nightshift
+spec:
+  template:
+    metadata:
+      labels:
+        dedicated: nightshift
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        # The EC2NodeClass of your cluster. Its subnets must cover every zone that shifts may use: the volume of a
+        # shift stays in its zone, so a replacement node must start there. Its metadataOptions must keep pods away
+        # from the IAM role of the node, as Karpenter's defaults do:
+        #     httpTokens: required
+        #     httpPutResponseHopLimit: 1
+        name: my-node-class
+      taints:
+        - key: dedicated
+          value: nightshift
+          effect: NoSchedule
+      requirements:
+        - key: karpenter.sh/capacity-type     # spot if there is any, else on-demand
+          operator: In
+          values: [spot, on-demand]
+        - key: kubernetes.io/arch
+          operator: In
+          values: [amd64]
+        - key: kubernetes.io/os
+          operator: In
+          values: [linux]
+        - key: karpenter.k8s.aws/instance-category     # no GPUs: those need a pool and a node class of their own
+          operator: In
+          values: [c, m, r]
+        - key: karpenter.k8s.aws/instance-generation
+          operator: Gt
+          values: ["4"]
+      # No terminationGracePeriod: a node that expires or is outdated then waits for its shifts to end.
+      expireAfter: 720h
+  # What all nodes of this pool have together. Nodes are never full, so allow more than the ResourceQuota does.
+  limits:
+    cpu: "128"
+    memory: 512Gi
+  disruption:
+    consolidationPolicy: WhenEmpty     # never move a running shift to save money
+    consolidateAfter: 5m

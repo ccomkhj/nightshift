@@ -18,7 +18,7 @@ from nightshift import core, goal, server
 from nightshift.cli import build_parser, main
 
 REPO = Path(__file__).resolve().parent.parent
-DOCS = [REPO / "README.md", *sorted((REPO / "docs").glob("*.md"))]
+DOCS = [REPO / "README.md", *sorted((REPO / "docs").glob("**/*.md"))]
 
 
 class CoreCase(unittest.TestCase):

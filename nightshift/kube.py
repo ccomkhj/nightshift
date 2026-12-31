@@ -41,6 +41,7 @@ ROLE = "nightshift.role"           # "shift" (the Job's pods) or "io"
 OWNER = "nightshift.owner"         # who started the shift. It tells people apart, it does not keep anyone out
 ANN_SIZE = "nightshift.dev/sandbox"  # on the PVC: {"image", "cpu", "memory", "gpus", "pod_patch", "owner", "secret", "env"}
 ANN_STATE = "nightshift.dev/state"   # on the PVC: compact state of a shift whose pod is gone
+ANN_USED = "nightshift.dev/used"     # on the PVC: when its Job was last deleted, which leaves no other trace of the time
 DEFAULT_SIZE = {"cpu": "2", "memory": "8Gi", "storage": "20Gi"}
 DEFAULT_IMAGE_REPO = "ghcr.io/ccomkhj/nightshift-sandbox"
 GPU_RESOURCE = "nvidia.com/gpu"
@@ -530,10 +531,18 @@ class KubeMachine(Machine):
         groups = self.groups(run_id)
         full = run_id is not None  # a listing is served from snapshots; one shift gets its whole state
         with ThreadPoolExecutor(max_workers=8) as pool:
-            states = dict(zip(groups, pool.map(lambda rid: self.shift_state(rid, groups[rid], full), groups)))
+            states = dict(zip(groups, pool.map(lambda rid: self.shift_state(rid, groups[rid], full) if full
+                                               else self.listed_state(rid, groups[rid]), groups)))
         for rid, st in states.items():
             st["owner"] = (groups[rid]["size"] or {}).get("owner")
         return states
+
+    def listed_state(self, run_id, group):
+        """One shift that cannot be read, because a quota refuses its io pod say, must not hide the others."""
+        try:
+            return self.shift_state(run_id, group, False)
+        except NightshiftError as exc:
+            return {"id": run_id, "machine": self.name, "status": "unreachable", "reason": str(exc), "alive": False}
 
     def shift_state(self, run_id, group, full):
         view = classify(group)
@@ -628,6 +637,11 @@ class KubeMachine(Machine):
     def shell_argv(self, run_id):
         return self.sh_argv(run_id, "cd /workspace && exec bash", tty=True)
 
+    def note_use(self, run_id):
+        """Before a Job is deleted: docs/kubernetes-cleanup.yaml tells the age of a shift without one by its volume."""
+        self.kubectl(["annotate", "--overwrite", "pvc", obj_name(run_id),
+                      "%s=%s" % (ANN_USED, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))])
+
     def stop(self, run_id):
         name, view = obj_name(run_id), classify(self.group(run_id))
         if view["pod"]:
@@ -636,6 +650,7 @@ class KubeMachine(Machine):
             rc, _, _ = self.kubectl(["wait", "--for=condition=complete", "job/" + name, "--timeout=150s"], timeout=180)
             if rc == 0:
                 return
+        self.note_use(run_id)
         self.delete(["job", name])  # not started yet, or not listening: the volume keeps the work
 
     def resume(self, run_id, add="2h", opts=None):
@@ -659,6 +674,7 @@ class KubeMachine(Machine):
             self.must(["patch", "pvc", name, "--type=merge", "-p", json.dumps(patch)], "Growing the volume")
         req = json.dumps({"add_seconds": core.parse_duration(add)})
         self.sh_must(run_id, "cat > RESUME && rm -f STOP", "Resuming the shift", stdin=req.encode(), timeout=400)
+        self.note_use(run_id)
         self.delete(["job/" + name, "pod/" + name + "-io"])  # the volume attaches to one node at a time
         self.must(["annotate", "--overwrite", "pvc", name, "%s=%s" % (ANN_SIZE, json.dumps(size)), ANN_STATE + "-"],
                   "Resuming the shift")

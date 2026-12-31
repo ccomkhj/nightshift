@@ -73,9 +73,12 @@ The sandbox image is pulled from `ghcr.io/ccomkhj/nightshift-sandbox`. A cluster
 
 ## For a team
 
-An admin applies [`kubernetes-namespace.yaml`](kubernetes-namespace.yaml) once: a
-namespace, a Role with the least nightshift needs, and a NetworkPolicy that keeps sandboxes away from the
-cluster and your private network (if your network plugin enforces such policies). Members of the namespace
+On EKS, follow [Set up a shared EKS cluster](eks/README.md). Elsewhere, an admin applies
+[`kubernetes-namespace.yaml`](kubernetes-namespace.yaml) once: a namespace, a Role with the least nightshift needs,
+limits for one shift and for all together, and a NetworkPolicy that keeps sandboxes away from the
+cluster and your private network (if your network plugin enforces such policies).
+[`kubernetes-cleanup.yaml`](kubernetes-cleanup.yaml) is optional. It deletes shifts 14 days after they ended, also
+those that nobody pulled. Members of the namespace
 see the same shifts and [can read each other's credentials](security.md#in-a-shared-namespace).
 
 Then write the cluster down once, in a file that everyone can get:
@@ -123,3 +126,10 @@ manifest and win over the Secret.
 `nightshift ls`, `report`, `pull` and the rest find the shift as usual. The repository may have up to 1 MB
 compressed, the limit of a ConfigMap; for larger ones use `nightshift run` without `--manifest`. If a
 namespace is shared, give everyone a Secret of their own with `--secret NAME`.
+
+If the cluster refuses the volume, `kubectl` reports that but still creates the rest. `nightshift` cannot see such a
+shift, and its pod waits forever and uses up the quota. Delete what is left, with the ID from the names in the output:
+
+```bash
+kubectl --context my-cluster -n nightshift delete job,configmap -l nightshift.run=ID
+```

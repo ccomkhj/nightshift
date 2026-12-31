@@ -7,14 +7,14 @@ Thanks for helping. The project aims to stay small, dependency-free and easy to 
 ```bash
 python -m unittest discover -s tests                 # fast tests, no Docker or cluster needed
 NIGHTSHIFT_E2E=1 python -m unittest tests.test_e2e   # a complete shift in Docker
-NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=docker-desktop python -m unittest tests.test_e2e   # ... on that cluster
+NIGHTSHIFT_E2E=1 NIGHTSHIFT_E2E_CONTEXT=docker-desktop python -m unittest tests.test_e2e tests.test_admin   # ... on that cluster
 python -m nightshift demo && python -m nightshift ui # try your change by hand
 ```
 
 The cluster tests work with any local cluster (Docker Desktop, kind, minikube). They use namespaces of their
-own (`nightshift-e2e-...`) and delete them. Run them after every change to `kube.py`: the
+own (`nightshift-e2e-...`) and delete them. Run them after every change to `kube.py` or `docs/kubernetes-*.yaml`: the
 fast tests check nightshift's logic, but only a cluster checks the manifests. CI runs them on several
-Kubernetes versions, because clusters differ in what they accept.
+Kubernetes versions, because clusters differ in what they accept. It does not run `tests.test_admin` on a cluster yet.
 
 Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your real configuration.
 
@@ -34,7 +34,9 @@ Set `NIGHTSHIFT_HOME` to a scratch directory to keep experiments away from your 
 | `README.md` | One line per topic and a link. The detail lives in `docs/`. |
 | `docs/how-to-use.md` | The guide for new users. |
 | `docs/*.md` | One page per topic. A test checks that the commands and links in them and in the README exist. |
-| `docs/kubernetes-namespace.yaml` | Namespace, Role and NetworkPolicy for a team. Its verbs must cover `PERMISSIONS` in `kube.py`; a test compares them. |
+| `docs/kubernetes-namespace.yaml` | Namespace, Role, limits and NetworkPolicy for a team. Its verbs must cover `PERMISSIONS` in `kube.py`; a test compares them. |
+| `docs/kubernetes-cleanup.yaml` | Optional: a CronJob that deletes old finished shifts. Its script is inline; `tests/test_admin.py` runs it from there. |
+| `docs/eks/` | What an admin sets up once for a shared EKS cluster, and `team.json`, the profile that members join. |
 | `nightshift/demo/` | The toy project and scripted agent behind `nightshift demo`. |
 
 ## Ground rules
