@@ -1,7 +1,8 @@
 # A namespace for nightshift with the least its users need. Nothing else is installed in the cluster.
 #
-# An admin edits the subjects at the end and applies it once:
-#     kubectl apply -f docs/kubernetes-namespace.yaml
+# An admin edits the group in the RoleBinding and the numbers in the ResourceQuota and the LimitRange, and
+# applies it once:
+#     kubectl --context my-cluster apply -f docs/kubernetes-namespace.yaml
 # Every member of the group then registers it:
 #     nightshift cluster add big --context my-cluster --namespace nightshift
 apiVersion: v1
@@ -49,6 +50,42 @@ subjects:
   - kind: Group              # change this to your team's group or users
     name: nightshift-users
     apiGroup: rbac.authorization.k8s.io
+---
+# What all shifts of the namespace may use together. The numbers are examples for a small team: edit them.
+# A shift that does not fit is refused at once, with the reason.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: nightshift
+  namespace: nightshift
+spec:
+  hard:
+    # Pods that have not ended: one per running shift, and small ones for `report`, `pull` and the cleanup.
+    # Do not count Jobs instead: the Job of a finished shift stays until the shift is deleted.
+    pods: "15"
+    requests.cpu: "64"
+    requests.memory: 256Gi
+    requests.nvidia.com/gpu: "2"
+    # Finished shifts count here too, until `nightshift rm` or kubernetes-cleanup.yaml deletes them.
+    persistentvolumeclaims: "60"
+    requests.storage: 2Ti
+---
+# What one shift may use. Examples as well: edit them.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: nightshift
+  namespace: nightshift
+spec:
+  limits:
+    - type: Container
+      # Do not add GPUs to `max`: it is also the default, so every pod would get that many.
+      max: {cpu: "32", memory: 128Gi}
+      # For containers that state no size. nightshift always states one.
+      default: {cpu: "1", memory: 2Gi}
+      defaultRequest: {cpu: 100m, memory: 256Mi}
+    - type: PersistentVolumeClaim
+      max: {storage: 500Gi}
 ---
 # Sandboxes accept no connections, and reach the internet but not the cluster or your private network.
 # It takes effect only if the cluster's network plugin enforces NetworkPolicy, and plugins usually let a
